@@ -2134,6 +2134,7 @@ bool FileOpenTextReader( fileTextReader *reader, const char *filename )
 	// ensure buffer is freed if the reader is being reused
 	reader->~fileTextReader();
 
+	bool ok = false;
 	if (FileOpen(&f, filename))
 	{
 		char *buf = (char*)malloc(f.size+1);
@@ -2146,11 +2147,16 @@ bool FileOpenTextReader( fileTextReader *reader, const char *filename )
 				reader->size = f.size;
 				reader->buffer = buf;
 				reader->pos = reader->buffer;
-				return true;
+				ok = true;
+			}
+			else
+			{
+				free(buf);   // read failed: reader keeps nothing, so this would leak
 			}
 		}
+		FileClose(&f);
 	}
-	return false;
+	return ok;
 }
 
 #define IS_NEWLINE(c) (((c) == '\r') || ((c) == '\n'))
