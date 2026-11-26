@@ -1867,6 +1867,10 @@ static int read_edid(bool force = false)
 	if (hdmi_main_fd < 0 || hdmi_edid_fd < 0) return 0;
 	if (is_edid_valid() && !force) return 1;
 
+	static unsigned long edid_gate = 0;
+	if (edid_gate && !CheckTimer(edid_gate)) return is_edid_valid() ? 1 : 0;
+	edid_gate = GetTimer(3000);
+
 	// read into scratch; replace live edid[] only on a valid read, so a transient failure can't blank it
 	static uint8_t buf[sizeof(edid)];
 	memset(buf, 0, sizeof(buf));
