@@ -11,6 +11,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
 
 #include "hardware.h"
 #include "user_io.h"
@@ -64,6 +66,11 @@
 static int hdmi_main_fd = -1;
 static int hdmi_edid_fd = -1;
 static int hdmi_spd_fd  = -1;
+
+static volatile int g_hdmi_reinit_req = 0;
+static volatile int hdmi_worker_ok = 0;   // 0 => worker not running: video_poll monitors inline (old behaviour)
+static void hdmi_worker_start(void);
+#define HDMI_LINK_DWELL_MS 300
 
 static int     use_vrr = 0;
 static int     use_freesync_spd = 0;
@@ -2706,6 +2713,8 @@ void video_init()
 	video_cfg_init();
 
 	video_set_mode(&v_def, 0);
+
+	hdmi_worker_start();
 }
 
 void video_reinit()
@@ -2775,48 +2784,114 @@ void video_hdmi_power(int on)
 	}
 }
 
+static void video_hdmi_monitor()
+{
+	if (!hdmi_has_int()) return;
+
+	static int  committed_link = -1;   // last acted-on link state (1=up, 0=down, -1=unknown)
+	static int  pending_link   = -2;
+	static unsigned long dwell_deadline = 0;
+
+	int have_int = fpga_get_hdmi_int();
+
+	if (!have_int && pending_link == -2) return;
+
+	if (have_int)
+	{
+		int irq_status = i2c_smbus_read_byte_data(hdmi_main_fd, 0x96);
+		if (irq_status > 0)
+		{
+			int clear_mask = irq_status & (0x80 | 0x40);
+			if (clear_mask) i2c_smbus_write_byte_data(hdmi_main_fd, 0x96, (uint8_t)clear_mask);
+		}
+	}
+
+	int status = i2c_smbus_read_byte_data(hdmi_main_fd, 0x42);
+	if (status < 0) return;                                       // bad read -> retry next pass
+	int link_up = ((status & 0x40) && (status & 0x20)) ? 1 : 0;
+
+	if (link_up == committed_link) { pending_link = -2; return; } // back to the committed state -> settle
+	if (link_up != pending_link)
+	{
+		pending_link = link_up;
+		dwell_deadline = GetTimer(HDMI_LINK_DWELL_MS);
+		return;
+	}
+	if (!CheckTimer(dwell_deadline)) return;
+
+	// Stable for the whole dwell window -> commit and act exactly once.
+	committed_link = link_up;
+	pending_link = -2;
+	if (link_up)
+	{
+		hdmi_need_init = 1;
+		if (hdmi_power)
+		{
+			printf("[HDMI] link stable UP -> re-initializing.\n");
+			tmds_power(1);             // raw TMDS power-up; NOT video_hdmi_power (would reinit here)
+			usleep(150000);            // power-settle on the worker, NOT co_poll
+			g_hdmi_reinit_req = 1;     // co_poll owns the FPGA SPI: it runs video_reinit()
+		}
+		else
+		{
+			printf("[HDMI] link stable UP, but HDMI is powered down. Will re-init upon wakeup.\n");
+		}
+	}
+	else
+	{
+		printf("[HDMI] link stable DOWN -> TMDS off.\n");
+		tmds_power(0);
+	}
+}
+
+static void *hdmi_worker_fn(void *)
+{
+	while (1)
+	{
+		video_hdmi_monitor();
+		usleep(20000);   // ~50 Hz; HDMI hotplug/EDID are human-timescale, never per co_poll round
+	}
+	return NULL;
+}
+
+static void hdmi_worker_start(void)
+{
+	if (hdmi_worker_ok) return;
+
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	cpu_set_t set; CPU_ZERO(&set); CPU_SET(0, &set);
+	pthread_attr_setaffinity_np(&attr, sizeof(set), &set);
+	pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+	pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+	struct sched_param sp; memset(&sp, 0, sizeof sp);
+	pthread_attr_setschedparam(&attr, &sp);
+
+	pthread_t t;
+	if (pthread_create(&t, &attr, hdmi_worker_fn, NULL) == 0)
+	{
+		hdmi_worker_ok = 1;
+		printf("[video] HDMI monitor thread up (SCHED_OTHER, core#0) — ADV7513 I2C off the USB/OSD thread\n");
+	}
+	else
+	{
+		printf("[video] HDMI monitor thread failed (%s) — monitoring inline on co_poll\n", strerror(errno));
+	}
+	pthread_attr_destroy(&attr);
+}
+
 void video_poll()
 {
 	if (!hdmi_has_int()) return;
 
 	cec_poll();
 
-	if (fpga_get_hdmi_int())
+	if (!hdmi_worker_ok) video_hdmi_monitor();
+
+	if (g_hdmi_reinit_req)
 	{
-		uint8_t irq_status = i2c_smbus_read_byte_data(hdmi_main_fd, 0x96);
-		if (irq_status == 0) return;
-
-		uint8_t clear_mask = irq_status & (0x80 | 0x40);
-		if (clear_mask) i2c_smbus_write_byte_data(hdmi_main_fd, 0x96, clear_mask);
-
-		if (irq_status & (0x80 | 0x40))
-		{
-			uint8_t current_status = i2c_smbus_read_byte_data(hdmi_main_fd, 0x42);
-
-			bool hpd_high = (current_status & 0x40) != 0; // Bit 6: HPD pin level
-			bool MS_high = (current_status & 0x20) != 0; // Bit 5: Monitor Sense level
-
-			// The safe window to read EDID is when BOTH 5V power (HPD)
-			// and internal display termination (Monitor Sense) are fully high and stable
-			if (hpd_high && MS_high)
-			{
-				hdmi_need_init = 1;
-				if (hdmi_power)
-				{
-					printf("[HDMI] HPD and Monitor Sense Stable. Power up, re-initializing...\n");
-					video_hdmi_power(1);
-				}
-				else
-				{
-					printf("[HDMI] HPD and Monitor Sense Stable, but HDMI is powered down. Will re-init upon wakeup.\n");
-				}
-			}
-			else
-			{
-				printf("[HDMI] Link lost or re-routing (HPD=%d, MS=%d)\n", hpd_high, MS_high);
-				tmds_power(0);
-			}
-		}
+		g_hdmi_reinit_req = 0;
+		video_reinit();
 	}
 }
 
