@@ -1,0 +1,764 @@
+/*
+    Copyright © 2026 Ruben Aparicio (@raparici)
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+/* BigMig: bigmigHD.device, the Main side: a service thread that moves the guest's disk blocks. */
+
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sched.h>
+#include <time.h>
+#include <errno.h>
+
+#include "../../shmem.h"
+#include "bigmig_idle.h"
+#include "bigmig_wake.h"
+#include "bigmig_wake_rt.h"
+#include "../../ide.h"
+#include "../../file_io.h"
+#include "../../user_io.h"
+#include "bigmig_config.h"
+#include "bigmighd.h"
+#include "../../ide_cdrom.h"
+#include "bigmig_container.h"
+
+/* Must match Emu68-A9 src/pistorm/amiga_memmap.h - the firmware owns these addresses. */
+#define HDFBOX_DDR_BASE   0x27FF2000u
+#define HDFBOX_SIZE       0x1000u
+#define HDFBOX_MAGIC      0x424D4844u   /* 'BMHD' */
+
+#define FASTRAM_Z2_PHYS   0x28800000u
+#define FASTRAM_Z2_SIZE   0x00800000u   /* 8 MB   */
+#define FASTRAM_Z3_PHYS   0x2A000000u
+#define FASTRAM_Z3_SIZE   0x10000000u   /* 256 MB */
+
+#define ZZ9000_VRAM_PHYS        0x23800000u   /* Emu68-A9 zz9000_board.c ZZ9000_VRAM_PHYS     */
+#define ZZ9000_BACKING_BYTES    0x04000000u   /* Emu68-A9 zz9000_board.c ZZ9000_BACKING_BYTES */
+#define ZZ9000_REGPAGE_BYTES    0x00010000u   /* the register page at board offset 0: not memory */
+#define ZZ9000_VRAM_DMA_PHYS    (ZZ9000_VRAM_PHYS + ZZ9000_REGPAGE_BYTES)
+#define ZZ9000_VRAM_DMA_END     (ZZ9000_VRAM_PHYS + ZZ9000_BACKING_BYTES)
+#define ZZ9000_VRAM_DMA_SIZE    (ZZ9000_VRAM_DMA_END - ZZ9000_VRAM_DMA_PHYS)
+
+/* hb_Command */
+#define HDFCMD_IDENTIFY   0
+#define HDFCMD_READ       1
+#define HDFCMD_WRITE      2
+#define HDFCMD_FLUSH      3
+#define HDFCMD_TRACE      5
+#define HDFCMD_EJECT      6
+
+/* hb_Status */
+#define HDFERR_OK         0
+#define HDFERR_NOUNIT     1
+#define HDFERR_RANGE      2
+#define HDFERR_IO         3
+#define HDFERR_READONLY   4
+#define HDFERR_BADBUFFER  5
+#define HDFERR_PROTOCOL   6
+
+#define HDFUF_READONLY    (1u << 0)
+#define HDFUF_CDROM       (1u << 1)
+#define HDF_MAX_UNITS     4
+#define CD_MAX_UNITS      4
+#define CD_UNIT_BASE      HDF_MAX_UNITS
+#define BIGMIG_CD_BLOCK   2048u
+#define CDBOX_MAGIC       0x424D4344u /* 'BMCD' - the appended CD extension is live */
+
+struct hdf_mbox {
+	uint32_t magic;
+	uint32_t seq_req;       /* firmware bumps this to submit                     */
+	uint32_t seq_done;
+	uint32_t command;
+	uint32_t unit;
+	uint32_t block;
+	uint32_t count;
+	uint32_t buffer_phys;   /* physical DDR address inside the guest's Fast RAM  */
+	uint32_t status;
+	uint32_t actual;
+	uint32_t unit_blocks[HDF_MAX_UNITS];
+	uint32_t unit_flags[HDF_MAX_UNITS];
+	uint32_t ext_magic;
+	uint32_t cd_blocks[CD_MAX_UNITS];   /* blocks of the disc IN the drive, 0 = empty tray */
+	uint32_t cd_flags[CD_MAX_UNITS];    /* HDFUF_READONLY|HDFUF_CDROM while a disc is in   */
+	uint32_t cd_change[CD_MAX_UNITS];   /* +1 on every insert / eject / replace            */
+	uint32_t trace_idx;                 /* +0x5C */
+	uint32_t trace[8];                  /* +0x60: (code << 16) | value */
+};
+
+static inline uint32_t be32(uint32_t v) { return __builtin_bswap32(v); }
+
+static volatile struct hdf_mbox *s_box = NULL;
+static uint8_t  *s_z2 = NULL;
+static uint8_t  *s_z3 = NULL;
+static uint8_t  *s_vram = NULL;
+static pthread_t s_thread;
+static volatile int s_quit = 0;
+static volatile int s_running = 0;
+static volatile int s_busy = 0;
+static volatile unsigned s_served = 0;
+static volatile unsigned s_errors = 0;
+
+unsigned bigmighd_served(void) { return s_served; }
+unsigned bigmighd_errors(void) { return s_errors; }
+
+static void *guest_ptr(uint32_t phys, uint32_t len)
+{
+	uint32_t end = phys + len;
+	if (end < phys) return NULL;                    /* wrapped */
+
+	if (s_z3 && phys >= FASTRAM_Z3_PHYS && end <= FASTRAM_Z3_PHYS + FASTRAM_Z3_SIZE)
+		return s_z3 + (phys - FASTRAM_Z3_PHYS);
+
+	if (s_z2 && phys >= FASTRAM_Z2_PHYS && end <= FASTRAM_Z2_PHYS + FASTRAM_Z2_SIZE)
+		return s_z2 + (phys - FASTRAM_Z2_PHYS);
+
+	if (s_vram && phys >= ZZ9000_VRAM_DMA_PHYS && end <= ZZ9000_VRAM_DMA_END)
+		return s_vram + (phys - ZZ9000_VRAM_DMA_PHYS);
+
+	return NULL;
+}
+
+static char     s_cd_id[CD_MAX_UNITS][1100];
+static uint32_t s_cd_change[CD_MAX_UNITS];
+
+/* The data track of a CD slot, or NULL if this slot is not a mounted CD. */
+static track_t *cd_track(drive_t *d)
+{
+	if (!d || !d->cd || !d->present) return NULL;
+	if (d->data_num >= d->track_cnt) return NULL;
+	return &d->track[d->data_num];
+}
+
+static drive_t *unit_drive(uint32_t unit)
+{
+	if (unit >= HDF_MAX_UNITS) return NULL;
+
+	if (!(bigmig_config.ide_cfg & 1)) return NULL;
+
+	drive_t *d = &ide_inst[unit >> 1].drive[unit & 1];
+
+	if (!d->present || !d->f || !d->f->opened()) return NULL;
+	return d;
+}
+
+static struct { uint32_t base_lba, win_blocks; } s_win[HDF_MAX_UNITS];
+static int      s_auto_owner[HDF_MAX_UNITS] = { -1, -1, -1, -1 };   /* slot whose container fed this unit, or -1 */
+static fileTYPE s_auto_file[HDF_MAX_UNITS];                          /* the auto-mounted units' own descriptors  */
+
+static void release_children(int owner)
+{
+	for (int u = 0; u < HDF_MAX_UNITS; u++)
+	{
+		if (s_auto_owner[u] != owner) continue;
+		printf("[bigmigHD] unit %d: released (slot %d's container is going away)\n", u, owner);
+		ide_img_set(u, 0, 0);                    /* closes s_auto_file[u]: it is the drive's f */
+		s_win[u].base_lba = 0;
+		s_win[u].win_blocks = 0;
+		s_auto_owner[u] = -1;
+	}
+}
+
+static int free_unit(void)
+{
+	for (int u = 0; u < HDF_MAX_UNITS; u++)
+	{
+		drive_t *d = &ide_inst[u >> 1].drive[u & 1];
+		if (bigmig_config.hardfile[u].cfg == 0 && !d->present && s_auto_owner[u] < 0) return u;
+	}
+	return -1;
+}
+
+static int auto_open(int u, int owner, const char *path, int rw, const struct bigmig_window *w)
+{
+	if (!FileOpenEx(&s_auto_file[u], path, rw ? (O_RDWR | O_SYNC) : O_RDONLY))
+	{
+		printf("[bigmigHD] unit %d: cannot open %s again for entry %d of slot %d's container\n", u, path, w->entry, owner);
+		return 0;
+	}
+	ide_img_set(u, &s_auto_file[u], 0);
+	s_win[u].base_lba = w->base_lba;
+	s_win[u].win_blocks = w->win_blocks;
+	s_auto_owner[u] = owner;
+	printf("[bigmigHD] unit %d: auto-mounted entry %d of slot %d's container: file LBA %u, %u blocks (%u MB)%s\n",
+	       u, w->entry, owner, w->base_lba, w->win_blocks, w->win_blocks / 2048, rw ? "" : " read-only");
+	return 1;
+}
+
+int bigmighd_open(int unit, const char *path)
+{
+	if (unit < 0 || unit >= HDF_MAX_UNITS) return ide_open(unit, path);
+
+	if (!path || !path[0])
+	{
+		if (s_auto_owner[unit] >= 0)
+		{
+			printf("[bigmigHD] unit %d: kept: auto-mounted from slot %d's container\n", unit, s_auto_owner[unit]);
+			return 1;
+		}
+	}
+	else if (s_auto_owner[unit] >= 0)
+	{
+		printf("[bigmigHD] unit %d: the user's file replaces the window auto-mounted from slot %d\n", unit, s_auto_owner[unit]);
+		s_auto_owner[unit] = -1;
+	}
+
+	release_children(unit);                      /* re-open or eject: this slot's container goes away first */
+
+	int r = ide_open(unit, path);
+	s_win[unit].base_lba = 0;
+	s_win[unit].win_blocks = 0;
+
+	drive_t *d = &ide_inst[unit >> 1].drive[unit & 1];
+	if (!d->present || d->cd || !d->f || !d->f->opened()) return r;
+
+	struct bigmig_window w[BIGMIG_MAX_WINDOWS];
+	int n = bigmig_probe_container(fileno(d->f->filp), (uint64_t)d->f->size, unit, w, BIGMIG_MAX_WINDOWS);
+	if (n <= 0) return r;
+
+	s_win[unit].base_lba = w[0].base_lba;
+	s_win[unit].win_blocks = w[0].win_blocks;
+	if (d->offset)
+	{
+		printf("[bigmigHD] unit %d:   virtual RDB (offset %u) dropped: the window holds a real one\n",
+		       unit, d->offset);
+		d->offset = 0;
+	}
+
+	for (int i = 1; i < n; i++)
+	{
+		int u = free_unit();
+		if (u < 0)
+		{
+			printf("[bigmigHD] unit %d:   entry %d (file LBA %u, %u blocks) NOT mounted: no free drive slot (a slot is free when its Disk row shows \"* no disk *\")\n",
+			       unit, w[i].entry, w[i].base_lba, w[i].win_blocks);
+			continue;
+		}
+		auto_open(u, unit, d->f->path, (d->f->mode & O_RDWR) != 0, &w[i]);
+	}
+	return r;
+}
+
+static struct {
+	bool     valid;
+	char     name[sizeof(((fileTYPE *)0)->name)];
+	uint32_t sectors, flags, base_lba, offset;
+} s_pub[HDF_MAX_UNITS];
+
+static void do_identify(void)
+{
+	for (uint32_t u = 0; u < HDF_MAX_UNITS; u++)
+	{
+		drive_t *d = unit_drive(u);
+		if (!d)
+		{
+			s_box->unit_blocks[u] = 0;
+			s_box->unit_flags[u]  = 0;
+			s_pub[u].valid = false;
+			continue;
+		}
+
+		if (d->cd)
+		{
+			s_box->unit_blocks[u] = 0;
+			s_box->unit_flags[u]  = 0;
+			s_pub[u].valid = false;
+			continue;
+		}
+
+		uint32_t sectors = (uint32_t)bigmig_unit_blocks((uint64_t)d->f->size, s_win[u].win_blocks) + d->offset;
+
+		uint32_t flags = (d->f->mode & O_RDWR) ? 0u : HDFUF_READONLY;
+		s_box->unit_blocks[u] = be32(sectors);
+		s_box->unit_flags[u]  = be32(flags);
+
+		if (s_pub[u].valid && s_pub[u].sectors == sectors && s_pub[u].flags == flags &&
+		    s_pub[u].base_lba == s_win[u].base_lba && s_pub[u].offset == d->offset &&
+		    !strcmp(s_pub[u].name, d->f->name))
+			continue;
+		s_pub[u].valid    = true;
+		s_pub[u].sectors  = sectors;
+		s_pub[u].flags    = flags;
+		s_pub[u].base_lba = s_win[u].base_lba;
+		s_pub[u].offset   = d->offset;
+		snprintf(s_pub[u].name, sizeof(s_pub[u].name), "%s", d->f->name);
+
+		char win[48] = "";
+		if (s_win[u].win_blocks)
+			snprintf(win, sizeof(win), " [MBR container: window @ file LBA %u]", s_win[u].base_lba);
+		printf("[bigmigHD] unit %u: %s, %u sectors (%u MB)%s%s%s\n", u, d->f->name,
+		       sectors, sectors / 2048, (d->f->mode & O_RDWR) ? "" : " read-only",
+		       d->offset ? " [partition image: virtual RDB]" : "", win);
+	}
+
+	for (int i = 0; i < CD_MAX_UNITS; i++)
+	{
+		drive_t *d = unit_drive(i);
+		track_t *t = cd_track(d);
+
+		char id[1100];
+		if (t) snprintf(id, sizeof(id), "%s|%u|%u", d->f->name, t->start, t->length);
+		else   id[0] = 0;
+
+		if (strcmp(id, s_cd_id[i]))
+		{
+			snprintf(s_cd_id[i], sizeof(s_cd_id[i]), "%s", id);
+			s_cd_change[i]++;
+			printf("[bigmigHD] CD drive %d: %s\n", CD_UNIT_BASE + i,
+			       t ? d->f->name : "tray empty");
+			if (t)
+				printf("[bigmigHD]   %u blocks of %u (%u MB), track %u @ LBA %u, %u-byte frames\n",
+				       t->length, BIGMIG_CD_BLOCK,
+				       (unsigned)(((uint64_t)t->length * BIGMIG_CD_BLOCK) >> 20),
+				       t->number, t->start, t->sectorSize);
+		}
+
+		s_box->cd_blocks[i] = be32(t ? t->length : 0u);
+		s_box->cd_flags[i]  = be32(t ? (HDFUF_READONLY | HDFUF_CDROM) : 0u);
+		s_box->cd_change[i] = be32(s_cd_change[i]);
+	}
+	s_box->ext_magic = be32(CDBOX_MAGIC);
+
+	s_box->status = be32(HDFERR_OK);
+}
+
+static void do_cd_transfer(uint32_t command, drive_t *d, track_t *t, uint32_t block,
+                           uint32_t count, uint32_t buffer_phys)
+{
+	if (command == HDFCMD_WRITE) { s_box->status = be32(HDFERR_READONLY); return; }
+
+	if ((uint64_t)block + count > t->length)
+		{ s_box->status = be32(HDFERR_RANGE); return; }
+
+	size_t len = (size_t)count * BIGMIG_CD_BLOCK;
+	uint8_t *dst = (uint8_t *)guest_ptr(buffer_phys, (uint32_t)len);
+	if (!dst) { s_box->status = be32(HDFERR_BADBUFFER); return; }
+
+	static uint8_t frame[2352];
+	uint32_t served = 0;
+	for (; served < count; served++)
+	{
+		if (cdrom_read_raw_sector(d, t->start + block + served, frame) < 0) break;
+		memcpy(dst + (size_t)served * BIGMIG_CD_BLOCK, frame + 16, BIGMIG_CD_BLOCK);
+	}
+
+	s_box->actual = be32(served);
+	if (served != count)
+	{
+		s_errors++;
+		printf("[bigmigHD] CD read block %u+%u: short (%u served)\n", block, count, served);
+		s_box->status = be32(HDFERR_IO);
+		return;
+	}
+	s_box->status = be32(HDFERR_OK);
+}
+
+static void do_transfer(uint32_t command, uint32_t unit, uint32_t block,
+                        uint32_t count, uint32_t buffer_phys)
+{
+	drive_t *d = unit_drive(unit);
+	if (!d) { s_box->status = be32(HDFERR_NOUNIT); return; }
+
+	uint32_t voff = d->offset;
+	uint32_t base = s_win[unit].base_lba;
+	uint64_t total = bigmig_unit_blocks((uint64_t)d->f->size, s_win[unit].win_blocks) + voff;
+	if ((uint64_t)block + count > total) { s_box->status = be32(HDFERR_RANGE); return; }
+
+	size_t len = (size_t)count << 9;
+	uint8_t *dst = (uint8_t *)guest_ptr(buffer_phys, (uint32_t)len);
+	if (!dst) { s_box->status = be32(HDFERR_BADBUFFER); return; }
+
+	if (command == HDFCMD_WRITE && !(d->f->mode & O_RDWR)) { s_box->status = be32(HDFERR_READONLY); return; }
+
+	int fd = fileno(d->f->filp);
+	uint32_t served = 0;   /* blocks handled so far */
+
+	/* (a) the synthetic first-cylinder region [0, voff) - only for a partition image. */
+	while (served < count && (block + served) < voff)
+	{
+		uint8_t *p = dst + ((size_t)served << 9);
+		if (command == HDFCMD_READ)
+			ide_fake_rdb_block(d, block + served, p);   /* RDSK@0, PART@1, zero else */
+		served++;
+	}
+
+	/* (b) the real data region [voff, total) -> file block (guest LBA - voff + base). */
+	if (served < count)
+	{
+		off_t off = (off_t)bigmig_unit_file_off(block + served, voff, base);
+		size_t rem = (size_t)(count - served) << 9;
+		uint8_t *p = dst + ((size_t)served << 9);
+		ssize_t done = 0;
+		while ((size_t)done < rem)
+		{
+			ssize_t n = (command == HDFCMD_READ)
+			              ? pread(fd, p + done, rem - done, off + done)
+			              : pwrite(fd, p + done, rem - done, off + done);
+			if (n < 0 && errno == EINTR) continue;
+			if (n <= 0) break;
+			done += n;
+		}
+		served += (uint32_t)(done >> 9);
+		if ((size_t)done != rem)
+		{
+			s_errors++;
+			printf("[bigmigHD] unit %u %s block %u+%u: short transfer at file off %lld (%s)\n",
+			       unit, command == HDFCMD_READ ? "read" : "write", block, count,
+			       (long long)off, strerror(errno));
+			s_box->actual = be32(served);
+			s_box->status = be32(HDFERR_IO);
+			return;
+		}
+	}
+
+	s_box->actual = be32(served);
+	s_box->status = be32(HDFERR_OK);
+}
+
+/* Returns the command it served (S1a: the caller decides from it whether the hot window is re-armed). */
+static uint32_t serve_one(void)
+{
+	uint32_t command = be32(s_box->command);
+	uint32_t unit    = be32(s_box->unit);
+	uint32_t block   = be32(s_box->block);
+	uint32_t count   = be32(s_box->count);
+	uint32_t buffer  = be32(s_box->buffer_phys);
+
+	s_box->actual = 0;
+
+	switch (command)
+	{
+	case HDFCMD_IDENTIFY:
+		do_identify();
+		break;
+
+	case HDFCMD_READ:
+	case HDFCMD_WRITE:
+	{
+		if (unit >= CD_UNIT_BASE)
+		{
+			drive_t *d = unit_drive(unit - CD_UNIT_BASE);
+			track_t *t = cd_track(d);
+			if (!t) { s_box->status = be32(HDFERR_NOUNIT); break; }   /* empty tray */
+			do_cd_transfer(command, d, t, block, count, buffer);
+		}
+		else do_transfer(command, unit, block, count, buffer);
+		break;
+	}
+
+	case HDFCMD_EJECT:
+	{
+		uint32_t drv = unit - CD_UNIT_BASE;
+		if (unit < CD_UNIT_BASE || drv >= CD_MAX_UNITS) { s_box->status = be32(HDFERR_NOUNIT); break; }
+
+		{
+			drive_t *d = unit_drive(drv);
+			if (!cd_track(d)) { s_box->status = be32(HDFERR_NOUNIT); break; }
+		}
+
+		printf("[bigmigHD] CD drive %u: eject asked for by the guest\n", unit);
+		bigmig_config.hardfile[drv].filename[0] = 0;
+		bigmig_config.hardfile[drv].cfg = 0;
+		bigmighd_open(drv, "");
+		s_box->status = be32(HDFERR_OK);
+		break;
+	}
+
+	case HDFCMD_TRACE:
+	{
+		uint32_t idx = be32(s_box->trace_idx) & 7u;
+		s_box->trace[idx] = be32(((block & 0xffffu) << 16) | (count & 0xffffu));
+		s_box->trace_idx  = be32((idx + 1u) & 7u);
+		s_box->status = be32(HDFERR_OK);
+		break;
+	}
+
+	case HDFCMD_FLUSH:
+	{
+		if (unit >= CD_UNIT_BASE)   /* nothing to flush on a read-only medium */
+			{ s_box->status = be32(HDFERR_OK); break; }
+		drive_t *d = unit_drive(unit);
+		if (!d) { s_box->status = be32(HDFERR_NOUNIT); break; }
+		s_box->status = be32(fdatasync(fileno(d->f->filp)) == 0 ? HDFERR_OK : HDFERR_IO);
+		break;
+	}
+
+	default:
+		s_box->status = be32(HDFERR_PROTOCOL);
+		break;
+	}
+
+	s_served++;
+	return command;
+}
+
+static volatile int  s_open_req[HDF_MAX_UNITS];
+static char          s_open_path[HDF_MAX_UNITS][1024];
+static volatile uint32_t s_open_gen = 0;
+static struct bigmig_waiter s_wake_hd;
+
+void bigmighd_request_open(int slot, const char *path)
+{
+	if (slot < 0 || slot >= HDF_MAX_UNITS) return;
+	snprintf(s_open_path[slot], sizeof(s_open_path[slot]), "%s", path ? path : "");
+	__sync_synchronize();
+	s_open_req[slot] = 1;
+	__atomic_add_fetch(&s_open_gen, 1u, __ATOMIC_SEQ_CST);
+	bigmig_wake_kick_now(&s_wake_hd);
+
+	if (!s_running)
+	{
+		s_open_req[slot] = 0;
+		bigmighd_open(slot, s_open_path[slot]);
+	}
+}
+
+static char s_cd_volume[CD_MAX_UNITS][33];
+
+static void cd_read_volume_name(int drv, char *out, size_t outsz)
+{
+	out[0] = 0;
+	drive_t *d = unit_drive(drv);
+	track_t *t = cd_track(d);
+	if (!t) return;
+
+	static uint8_t frame[2352];
+	if (cdrom_read_raw_sector(d, t->start + 16, frame) < 0) return;
+	const uint8_t *u = frame + 16;                       /* 2048 user bytes  */
+	if (u[0] != 1 || memcmp(u + 1, "CD001", 5)) return;  /* not a PVD        */
+
+	/* Volume Identifier: 32 bytes at offset 40, space padded. */
+	size_t n = 32;
+	while (n && u[40 + n - 1] == ' ') n--;
+	if (n >= outsz) n = outsz - 1;
+	memcpy(out, u + 40, n);
+	out[n] = 0;
+}
+
+/* Which other drive already holds a disc of this name, or -1. */
+static int cd_volume_clash(int drv, const char *name)
+{
+	if (!name || !name[0]) return -1;
+	for (int i = 0; i < CD_MAX_UNITS; i++)
+		if (i != drv && !strcasecmp(s_cd_volume[i], name)) return i;
+	return -1;
+}
+
+/* Set when a request was refused, so the OSD can say why. */
+volatile int  bigmighd_reject_slot = -1;
+char          bigmighd_reject_msg[96];
+
+static void serve_open_requests(void)
+{
+	for (int i = 0; i < HDF_MAX_UNITS; i++)
+	{
+		if (!s_open_req[i]) continue;
+		s_open_req[i] = 0;
+		__sync_synchronize();
+		printf("[bigmigHD] slot %d: %s (from the OSD, done on the service thread)\n",
+		       i, s_open_path[i][0] ? s_open_path[i] : "ejected");
+
+		{
+			struct timespec t0, t1;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			bigmighd_open(i, s_open_path[i]);
+			clock_gettime(CLOCK_MONOTONIC, &t1);
+			uint32_t ms = (uint32_t)((t1.tv_sec - t0.tv_sec) * 1000 +
+			                         (t1.tv_nsec - t0.tv_nsec) / 1000000);
+			uint32_t idx = be32(s_box->trace_idx) & 7u;
+			s_box->trace[idx] = be32((0x0Cu << 16) | (ms & 0xffffu));   /* code 12 = open ms */
+			s_box->trace_idx  = be32((idx + 1u) & 7u);
+			printf("[bigmigHD]   open took %u ms\n", ms);
+		}
+
+		if (i < CD_MAX_UNITS)
+		{
+			char vol[33];
+			cd_read_volume_name(i, vol, sizeof(vol));
+			int clash = cd_volume_clash(i, vol);
+			if (clash >= 0)
+			{
+				printf("[bigmigHD] slot %d refused: \"%s\" is already in CD drive %d\n",
+				       i, vol, CD_UNIT_BASE + clash);
+				bigmighd_open(i, "");                  /* take it straight back out   */
+				bigmig_config.hardfile[i].filename[0] = 0;
+				bigmig_config.hardfile[i].cfg = 0;
+				s_cd_volume[i][0] = 0;
+				snprintf(bigmighd_reject_msg, sizeof(bigmighd_reject_msg),
+				         "\"%s\" is already in CD%d", vol, clash);
+				bigmighd_reject_slot = i;
+			}
+			else snprintf(s_cd_volume[i], sizeof(s_cd_volume[i]), "%s", vol);
+		}
+	}
+}
+
+static void *service_thread(void *)
+{
+	uint32_t last_seq = be32(s_box->seq_req);
+
+	s_box->seq_done = be32(last_seq);
+	s_box->magic    = be32(HDFBOX_MAGIC);
+
+	uint64_t last_ns = bigmig_mono_ns();    /* when this thread last served a request (the idle window) */
+	while (!s_quit)
+	{
+		uint32_t open_gen = __atomic_load_n(&s_open_gen, __ATOMIC_SEQ_CST);
+		serve_open_requests();
+
+		uint32_t seq = be32(s_box->seq_req);
+
+		if (seq != last_seq)
+		{
+			s_busy = 1;
+			uint32_t cmd = serve_one();
+			s_busy = 0;
+			last_seq = seq;
+			__sync_synchronize();
+			s_box->seq_done = be32(seq);
+			if (!BW_LD(bigmig_wake.rearm_rw) || bigmig_wake_cmd_rearms(cmd))
+				last_ns = bigmig_mono_ns();
+			continue;                       /* stay hot: transfers arrive in bursts */
+		}
+
+		uint64_t now = bigmig_mono_ns();
+		bigmig_wake_refresh(now);
+
+		if (BW_LD(bigmig_wake.kick) && s_wake_hd.rfd >= 0 &&
+		    now - last_ns >= (uint64_t)BW_LD(bigmig_wake.park_ms) * 1000000ull)
+		{
+			bigmig_waiter_seen(&s_wake_hd, 0, be32(last_seq));
+			bigmig_waiter_seen(&s_wake_hd, 1, open_gen);
+			bigmig_waiter_park(&s_wake_hd, BW_LD(bigmig_wake.safety_ms));
+			continue;
+		}
+
+		s_wake_hd.sleeps++;
+		struct timespec ts = { 0, (long)bigmig_idle_sleep_ns(bigmig_mono_ns() - last_ns) };
+		nanosleep(&ts, NULL);
+	}
+
+	s_running = 0;
+	return NULL;
+}
+
+void bigmighd_reset(void)
+{
+	if (!s_box) return;
+
+	s_box->seq_done = s_box->seq_req;
+	s_served = 0;
+	s_errors = 0;
+	for (uint32_t u = 0; u < HDF_MAX_UNITS; u++) s_pub[u].valid = false;
+}
+
+void bigmighd_start(void)
+{
+	if (s_running) return;
+
+	s_box = (volatile struct hdf_mbox *)shmem_map(HDFBOX_DDR_BASE, HDFBOX_SIZE);
+	if (!s_box) { printf("[bigmigHD] cannot map the mailbox at %08x — service not started\n", HDFBOX_DDR_BASE); return; }
+
+	s_z2 = (uint8_t *)shmem_map(FASTRAM_Z2_PHYS, FASTRAM_Z2_SIZE);
+	s_z3 = (uint8_t *)shmem_map(FASTRAM_Z3_PHYS, FASTRAM_Z3_SIZE);
+	if (!s_z3) { printf("[bigmigHD] cannot map the guest's Z3 Fast RAM — service not started\n"); return; }
+	s_vram = (uint8_t *)shmem_map(ZZ9000_VRAM_DMA_PHYS, ZZ9000_VRAM_DMA_SIZE);
+	if (!s_vram) printf("[bigmigHD] cannot map the ZZ9000 VRAM -- VRAM buffers will be refused (the driver bounces them)\n");
+
+	bigmig_wake_load();
+	{
+		int efd = bigmig_wake_eventfd();
+		bigmig_waiter_init(&s_wake_hd, efd, efd);
+		bigmig_waiter_watch(&s_wake_hd, 0, &s_box->seq_req, 0xFFFFFFFFu);
+		bigmig_waiter_watch(&s_wake_hd, 1, &s_open_gen, 0xFFFFFFFFu);
+		bigmig_wake_register(&s_wake_hd, "bigmighd");
+	}
+
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+
+	cpu_set_t set;
+	CPU_ZERO(&set);
+	CPU_SET(0, &set);
+	pthread_attr_setaffinity_np(&attr, sizeof(set), &set);
+
+	struct sched_param sp;
+	memset(&sp, 0, sizeof(sp));
+	sp.sched_priority = 39;
+	pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+	pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
+	pthread_attr_setschedparam(&attr, &sp);
+
+	s_quit = 0;
+	s_running = 1;
+
+	if (pthread_create(&s_thread, &attr, service_thread, NULL) != 0)
+	{
+		printf("[bigmigHD] SCHED_FIFO(39) refused (%s) — retrying at default priority;\n"
+		       "           expect worse latency than the design assumes\n", strerror(errno));
+		pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+		pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+		memset(&sp, 0, sizeof(sp));
+		pthread_attr_setschedparam(&attr, &sp);
+
+		if (pthread_create(&s_thread, &attr, service_thread, NULL) != 0)
+		{
+			printf("[bigmigHD] service thread would not start (%s)\n", strerror(errno));
+			s_running = 0;
+			pthread_attr_destroy(&attr);
+			return;
+		}
+	}
+	else
+	{
+		printf("[bigmigHD] service thread up: SCHED_FIFO(39), core #0\n");
+	}
+
+	pthread_attr_destroy(&attr);
+}
+
+int bigmighd_quiesce(unsigned timeout_ms)
+{
+	if (!s_running || !s_box) return 1;
+
+	for (unsigned waited = 0; waited < timeout_ms * 10; waited++)
+	{
+		if (!s_busy && s_box->seq_req == s_box->seq_done) return 1;
+		bigmig_waiter_kick_if_pending(&s_wake_hd);
+
+		struct timespec ts = { 0, 100000 };
+		nanosleep(&ts, NULL);
+	}
+
+	printf("[bigmigHD] still busy after %u ms — continuing anyway;\n"
+	       "           a transfer may be cut short, though O_SYNC means anything already\n"
+	       "           acknowledged to the guest is on the card\n", timeout_ms);
+	return 0;
+}
+
+void bigmighd_stop(void)
+{
+	if (!s_running) return;
+
+	bigmighd_quiesce(500);
+	s_quit = 1;
+	bigmig_wake_kick_now(&s_wake_hd);
+
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += 1;
+
+	if (pthread_timedjoin_np(s_thread, NULL, &ts) != 0)
+		printf("[bigmigHD] service thread did not exit in 1 s — abandoning it\n");
+
+	s_running = 0;
+}
+
+int bigmig_hdd_present(int unit)
+{
+	if (unit < 0 || unit > 3) return 0;
+	return bigmig_config.hardfile[unit].cfg != 0;
+}

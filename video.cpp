@@ -2274,6 +2274,7 @@ static void video_set_mode(vmode_custom_t *v, double Fpix)
 	}
 
 	printf("Send HDMI parameters:\n");
+	if (is_bigmig()) bigmig_vsync_wait();   /* BigMig */
 	spi_uio_cmd_cont(UIO_SET_VIDEO);
 	printf("video: ");
 	for (int i = 1; i <= 8; i++)
@@ -3162,7 +3163,7 @@ static void video_scaling_adjust(const VideoInfo *vi, const vmode_custom_t *vm)
 		}
 	}
 
-	minimig_set_adjust(2);
+	amiga_set_adjust(2);   /* BigMig */
 }
 
 bool video_mode_select(uint32_t vtime, vmode_custom_t* out_mode)
@@ -3446,6 +3447,13 @@ void video_mode_adjust(bool force)
 		show_video_info(&video_info, &v_cur);
 		set_yc_mode();
 		spd_config_update();
+
+		static int prev_fb_en = -1;
+		if (is_bigmig() && video_info.fb_en != prev_fb_en)
+		{
+			prev_fb_en = video_info.fb_en;
+			InfoQueued(bigmig_video_type_label(video_info.fb_en), 6000);
+		}
 	}
 	rep_force = false;
 
@@ -3454,7 +3462,7 @@ void video_mode_adjust(bool force)
 	if(menu != menu_now && cfg.spd_quirk < 2) spd_config_update();
 	menu = menu_now;
 
-	if (vid_changed && !is_menu())
+	if ((vid_changed || (is_bigmig() && bigmig_vsync_pending())) && !is_menu())
 	{
 		if (cfg_has_video_sections())
 		{
@@ -3463,7 +3471,8 @@ void video_mode_adjust(bool force)
 			user_io_send_buttons(1);
 		}
 
-		if ((cfg.vsync_adjust || cfg.vscale_mode >= 4))
+		if ((cfg.vsync_adjust || cfg.vscale_mode >= 4) && is_bigmig() && bigmig_vsync_hold(&video_info)) rep_force = true;   /* BigMig */
+		else if ((cfg.vsync_adjust || cfg.vscale_mode >= 4))
 		{
 			const uint32_t vtime = video_info.vtime;
 
@@ -3500,9 +3509,12 @@ void video_mode_adjust(bool force)
 				}
 			}
 
+			if (!is_bigmig() || bigmig_vsync_should_set(v->item, Fpix))   /* BigMig */
+			{
 			video_set_mode(v, Fpix);
 			user_io_send_buttons(1);
 			rep_force = true;
+			}
 		}
 		else if (use_vrr == VRR_MISTER)
 		{
@@ -3629,6 +3641,11 @@ int video_fb_state()
 	}
 
 	return fb_enabled;
+}
+
+int video_output_width()
+{
+	return (int)v_cur.param.hact;
 }
 
 

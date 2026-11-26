@@ -21,6 +21,8 @@
 #include "input.h"
 #include "autofire.h"
 #include "user_io.h"
+#include "support/minimig/minimig_config.h"
+#include "support/bigmig/usbwd.h"   // [usbwd] USB/input watchdog hooks (framework: every core gets it)
 #include "menu.h"
 #include "hardware.h"
 #include "cfg.h"
@@ -3892,6 +3894,7 @@ static void input_cb(struct input_event *ev, struct input_absinfo *absinfo, int 
 				}
 
 				if (ev->code == KEY_HOMEPAGE) ev->code = KEY_MENU;
+				if (send_key && ev->value <= 1 && user_io_osd_is_visible() && usbwd_osd_filter(ev->code, ev->value)) return;
 				if (send_key) user_io_kbd(ev->code, ev->value);
 				return;
 			}
@@ -5147,12 +5150,15 @@ int input_test(int getchar)
 		pool[NUMDEV + 2].fd = open(LED_MONITOR, O_RDONLY | O_CLOEXEC);
 		pool[NUMDEV + 2].events = POLLPRI;
 
+		usbwd_init();   // [usbwd] arm the USB/input watchdog (usbwd.cpp)
+
 		state++;
 	}
 
 	if (state == 1)
 	{
 		timeout = 0;
+		usbwd_devices_closed();   // [usbwd] every close-all path (hotplug, reopen, joycon) arrives here
 		printf("Open up to %d input devices.\n", NUMDEV);
 		for (int i = 0; i < NUMDEV; i++)
 		{
@@ -5268,6 +5274,8 @@ int input_test(int getchar)
 						{
 							if (strcasestr(input[n].name, "Motion"))
 							{
+								// [usbwd] its ~200 reports/s are the pad's heartbeat: the watchdog keeps its OWN fd on it
+								usbwd_heartbeat_candidate(input[n].devname, input[n].name, input[n].vid, input[n].pid, input[n].bustype);
 								// don't use Accelerometer
 								close(pool[n].fd);
 								pool[n].fd = -1;
@@ -5555,6 +5563,7 @@ int input_test(int getchar)
 			for (int i = 0; i < n; i++)
 			{
 				printf("opened %d(%2d): %s (%04x:%04x:%08x) %d \"%s\" \"%s\"\n", i, input[i].bind, input[i].devname, input[i].vid, input[i].pid, input[i].unique_hash, input[i].quirk, input[i].id, input[i].name);
+				usbwd_device_opened(i, pool[i].fd, input[i].devname, input[i].name, input[i].sysfs, input[i].vid, input[i].pid, input[i].bustype, input[i].mouse);   // [usbwd]
 				restore_player(i);
 				setup_deadzone(&ev, i);
 			}
@@ -5594,11 +5603,25 @@ int input_test(int getchar)
 
 	if (state == 2)
 	{
+		if (usbwd_tick(user_io_osd_is_visible()))
+		{
+			for (int i = 0; i < NUMDEV; i++) if (pool[i].fd >= 0)
+			{
+				ioctl(pool[i].fd, EVIOCGRAB, 0);
+				close(pool[i].fd);
+			}
+			state = 1;
+			return 0;
+		}
+
 		int timeout = 0;
 		if (is_menu() && video_fb_state()) timeout = 25;
 
+		int usbwd_iters = 0;
 		while (1)
 		{
+			if (++usbwd_iters > 256) { usbwd_drain_capped(usbwd_iters - 1); break; }   // [usbwd] the rest waits one round (< 1 ms)
+			usbwd_src = -1;   // [usbwd] no device is being processed yet
 
 			if (cfg.rumble && !is_menu())
 			{
@@ -5636,6 +5659,20 @@ int input_test(int getchar)
 				return 0;
 			}
 
+			{
+				bool usbwd_err = false;
+				for (int i = 0; i < NUMDEV; i++)
+				{
+					if (pool[i].fd < 0 || !(pool[i].revents & (POLLERR | POLLHUP | POLLNVAL))) continue;
+					usbwd_error_revent(i, pool[i].revents);
+					ioctl(pool[i].fd, EVIOCGRAB, 0);
+					close(pool[i].fd);
+					pool[i].fd = -1;
+					usbwd_err = true;
+				}
+				if (usbwd_err) break;
+			}
+
 			for (int pos = 0; pos < NUMDEV; pos++)
 			{
 				int i = pos;
@@ -5647,6 +5684,7 @@ int input_test(int getchar)
 						memset(&ev, 0, sizeof(ev));
 						if (read(pool[i].fd, &ev, sizeof(ev)) == sizeof(ev))
 						{
+							usbwd_src = i; usbwd_event(i, &ev);   // [usbwd] per-device rate, event age, OSD attribution
 							if (getchar)
 							{
 								if (ev.type == EV_KEY && ev.value >= 1)
@@ -6144,6 +6182,7 @@ int input_test(int getchar)
 						uint8_t data[4] = {};
 						if (read(pool[i].fd, data, sizeof(data)))
 						{
+							usbwd_src = i; usbwd_mouse_packet(i);   // [usbwd]
 							int edev = i;
 							int dev = i;
 							if (input[i].bind >= 0) edev = input[i].bind; // mouse to event

@@ -16,6 +16,7 @@
 #include "support/vhd/vhdcfg.h"
 #include "support/minimig/minimig_hdd.h"
 #include "support/minimig/minimig_config.h"
+#include "support/bigmig/bigmig.h"
 #include "spi.h"
 #include "user_io.h"
 #include "file_io.h"
@@ -416,6 +417,8 @@ static void fill_fake_rdb(drive_t *drive, uint32_t sector, int cnt)
 		buff += 512;
 	}
 }
+
+void ide_fake_rdb_block(struct drive_t *drive, uint32_t lba, void *dst) { fill_fake_rdb(drive, lba, 1); memcpy(dst, ide_buf, 512); }
 
 void ide_img_set(uint32_t drvnum, fileTYPE *f, int cd, int sectors, int heads, int offset, int type)
 {
@@ -1119,14 +1122,14 @@ int ide_open(uint8_t unit, const char* filename)
 	static fileTYPE hdd_file[4] = {};
 	chs_t chs = {};
 
-	if (!is_minimig()
-	    || ((minimig_config.ide_cfg & 1) && minimig_config.hardfile[unit].cfg))
+	if (is_bigmig() ? bigmig_hdd_present(unit)
+	    : (!is_minimig() || ((minimig_config.ide_cfg & 1) && minimig_config.hardfile[unit].cfg)))
 	{
 		printf("\nChecking HDD %d\n", unit);
 		if (filename[0] && FileOpenEx(&hdd_file[unit], filename, FileCanWrite(filename) ? O_RDWR : O_RDONLY))
 		{
 			printf("file: \"%s\": ", hdd_file[unit].name);
-			guess_geometry(&hdd_file[unit], &chs, is_minimig() && !strcasecmp(".hdf", filename + strlen(filename) - 4));
+			guess_geometry(&hdd_file[unit], &chs, (is_minimig() || is_bigmig()) && !strcasecmp(".hdf", filename + strlen(filename) - 4));   /* BigMig */
 			printf("size: %llu (%llu MB)\n", hdd_file[unit].size, hdd_file[unit].size >> 20);
 			printf("CHS: %u/%u/%u", chs.cylinders, chs.heads, chs.sectors);
 			printf(" (%llu MB), ", ((((uint64_t)chs.cylinders) * chs.heads * chs.sectors) >> 11));

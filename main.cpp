@@ -23,6 +23,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <unistd.h>
 #include <stdio.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <inttypes.h>
 #include <ctype.h>
 #include <string.h>
@@ -34,22 +35,47 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "scheduler.h"
 #include "osd.h"
 #include "offload.h"
+#include "support/bigmig/bigmig.h"
 
+#ifdef BIGMIG_VERSION_STR
+const char *version = "$VER:" BIGMIG_VERSION_STR;
+#else
 const char *version = "$VER:" VDATE;
+#endif
 
 int main(int argc, char *argv[])
 {
-	// Always pin main worker process to core #1 as core #0 is the
-	// hardware interrupt handler in Linux.  This reduces idle latency
-	// in the main loop by about 6-7x.
 	cpu_set_t set;
 	CPU_ZERO(&set);
-	CPU_SET(1, &set);
-	sched_setaffinity(0, sizeof(set), &set);
+	if (emu68_amp_active())
+	{
+		CPU_SET(0, &set);
+		sched_setaffinity(0, sizeof(set), &set);
+		struct sched_param sp;
+		sp.sched_priority = 48;
+		if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0)
+			printf("[amp] SCHED_FIFO refused (need root/CAP_SYS_NICE) — continuing SCHED_OTHER\n");
+		{
+			if (mlockall(MCL_CURRENT) != 0)
+				printf("[amp] mlockall(MCL_CURRENT) failed (need root/CAP_IPC_LOCK) — RT loop may fault-stall\n");
+			else
+				printf("[amp] RT loop pages locked (mlockall MCL_CURRENT)\n");
+		}
+		printf("[amp] AMP-Hybrid: main loop -> core #0, SCHED_FIFO; core #1 reserved for Emu68-A9\n");
+	}
+	else
+	{
+		CPU_SET(1, &set);
+		sched_setaffinity(0, sizeof(set), &set);
+	}
 
 	offload_start();
 
+	if (emu68_amp_active()) bigmighd_start();
+	if (emu68_amp_active()) bigmig_share_start();
+
 	fpga_io_init();
+	bigmig_sidecar_reconcile();
 
 	DISKLED_OFF;
 

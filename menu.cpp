@@ -68,6 +68,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "profiling.h"
 #include "str_util.h"
 #include "autofire.h"
+#include "support/bigmig/usbwd.h"   // [usbwd] OSD key-slot accounting (set / delivered / lost)
 
 /*menu states*/
 enum MENU
@@ -195,6 +196,7 @@ enum MENU
 	MENU_MINIMIG_SAVECONFIG2,
 	MENU_MINIMIG_PRESET1,
 	MENU_MINIMIG_PRESET2,
+#include "support/bigmig/bigmig_menu_enum.inc"
 
 	// Atari ST
 	MENU_ST_MAIN1,
@@ -301,6 +303,7 @@ static const char *helptexts[] =
 	"                                Minimig can make use of up to 2 megabytes of Chip RAM, up to 1.5 megabytes of Slow RAM (A500 Trapdoor RAM), and up to 384 megabytes of Fast RAM (8MB max for 68000 mode). To use the HRTmon feature you will need a file on the SD card named hrtmon.rom.",
 	"                                Backspace key (or B-hold + A on gamepad) to unmount",
 	"                                Backspace key (or B-hold + A on gamepad) to clear stored option. You have to reload the core to be able to use default value.",
+	bigmig_helptext_drives, bigmig_helptext_system, bigmig_helptext_emu68,   /* BigMig */
 };
 
 static const uint32_t helptext_timeouts[] =
@@ -313,6 +316,7 @@ static const uint32_t helptext_timeouts[] =
 	10000,
 	10000,
 	10000
+	, 10000, 10000, 10000   // support/bigmig/
 };
 
 static const char *info_top = "\x80\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x82";
@@ -564,6 +568,7 @@ static uint32_t menu_key = 0;
 void menu_key_set(unsigned int c)
 {
 	//printf("OSD enqueue: %x\n", c);
+	usbwd_osdkey_set(c);   // [usbwd]
 	menu_key = c;
 }
 
@@ -672,6 +677,7 @@ static uint32_t menu_key_get(void)
 		last_but = but;
 	}
 
+	if (c) usbwd_osdkey_got(c);   // [usbwd]
 	return(c);
 }
 
@@ -1048,7 +1054,7 @@ static void menu_button_name(int button, char *buf, size_t bsize)
 
 static void menu_parse_buttons()
 {
-	if (is_minimig())
+	if (is_minimig() || is_bigmig())   /* BigMig */
 	{
 		joy_bcount = 7;
 		strcpy(joy_bnames[0], "A(Red/Fire)");
@@ -1103,6 +1109,7 @@ static void *close_pipe_async(void *arg)
 	return NULL;
 }
 
+#include "support/bigmig/bigmig_menu_glue.inc"
 void HandleUI(void)
 {
 	PROFILE_FUNCTION();
@@ -1598,6 +1605,7 @@ void HandleUI(void)
 		break;
 
 	case MENU_INFO:
+		if (bigmig_info_next()) break;   /* BigMig */
 		if (CheckTimer(menu_timer)) menustate = MENU_NONE1;
 		// fall through
 
@@ -1631,6 +1639,7 @@ void HandleUI(void)
 					menusub = 6;
 					SelectFile("", 0, SCANO_CORES, MENU_CORE_FILE_SELECTED1, MENU_SYSTEM1);
 				}
+				else if (is_bigmig()) { menustate = MENU_BIGMIG_MAIN1; }   // support/bigmig/
 				else if (is_minimig())
 				{
 					menustate = MENU_MINIMIG_MAIN1;
@@ -2926,7 +2935,7 @@ void HandleUI(void)
 					MenuWrite(n++, s, menusub == 10, !audio_filter_en() || !S_ISDIR(getFileType(AFILTER_DIR)));
 				}
 
-				if (!is_minimig() && !is_st())
+				if (!is_minimig() && !is_st() && !is_bigmig())   /* BigMig */
 				{
 					menumask |= 0x6000;
 					MenuWrite(n++);
@@ -2993,7 +3002,7 @@ void HandleUI(void)
 				break;
 
 			case 2:
-				if (is_minimig())
+				if (is_minimig() || is_bigmig())   /* BigMig */
 				{
 					joy_bcount = 7;
 					strcpy(joy_bnames[0], "A(Red/Fire)");
@@ -3128,7 +3137,8 @@ void HandleUI(void)
 			switch (user_io_core_type())
 			{
 			case CORE_TYPE_8BIT:
-				if (is_minimig())
+				if (is_bigmig()) { menusub = 0; menustate = MENU_BIGMIG_MAIN1; }   // support/bigmig/
+				else if (is_minimig())
 				{
 					menusub = 0;
 					menustate = MENU_MINIMIG_MAIN1;
@@ -4129,6 +4139,7 @@ void HandleUI(void)
 					menusub = 4;
 					menustate = MENU_SYSTEM1;
 				}
+				else if (is_bigmig()) { menusub = 0; menustate = MENU_BIGMIG_MAIN1; }   // support/bigmig/
 				else if (is_minimig())
 				{
 					menusub = 0;
@@ -5774,7 +5785,7 @@ void HandleUI(void)
 		/******************************************************************/
 	case MENU_RESET1:
 		m = 0;
-		if (is_minimig()) m = 1;
+		if (is_minimig() || is_bigmig()) m = 1;   /* BigMig */
 		helptext_idx = 0;
 		OsdSetTitle("Reset", 0);
 		menumask = 0x03;	// Yes / No
@@ -5794,7 +5805,7 @@ void HandleUI(void)
 
 	case MENU_RESET2:
 		m = 0;
-		if (is_minimig()) m = 1;
+		if (is_minimig() || is_bigmig()) m = 1;   /* BigMig */
 		if (user_io_core_type() == CORE_TYPE_SHARPMZ)  m = 2;
 
 		if (select && menusub == 0)
@@ -5802,7 +5813,7 @@ void HandleUI(void)
 			if (m)
 			{
 				menustate = MENU_NONE1;
-				minimig_reset();
+				if (is_bigmig()) bigmig_reset(); else minimig_reset();   /* BigMig */
 			}
             else if(m == 2)
             {
@@ -5839,6 +5850,7 @@ void HandleUI(void)
 		/******************************************************************/
 		/* minimig main menu                                              */
 		/******************************************************************/
+#include "support/bigmig/bigmig_menu.inc"
 	case MENU_MINIMIG_MAIN1:
 		menumask = 0xFBC0;
 		OsdSetTitle("Minimig", OSD_ARROW_RIGHT | OSD_ARROW_LEFT);
@@ -8373,7 +8385,7 @@ void Info(const char *message, int timeout, int width, int height, int frame)
 	if (menustate <= MENU_INFO)
 	{
 		OSD_PrintInfo(message, &width, &height, frame);
-		InfoEnable(20, (cfg.direct_video && get_vga_fb()) ? 30 : 10, width, height);
+		InfoEnable(is_bigmig() ? bigmig_info_x(width) : 20, (cfg.direct_video && get_vga_fb()) ? 30 : 10, width, height);   // support/bigmig/
 		OsdSetSize(16);
 
 		menu_timer = GetTimer(timeout);

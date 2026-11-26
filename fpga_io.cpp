@@ -22,6 +22,7 @@
 #include "fpga_system_manager.h"
 #include "fpga_reset_manager.h"
 #include "fpga_nic301.h"
+#include "support/bigmig/bigmig.h"
 
 #define FPGA_REG_BASE 0xFF000000
 #define FPGA_REG_SIZE 0x01000000
@@ -42,6 +43,9 @@ static uint32_t *map_base;
 #define readl(reg) *MAP_ADDR(reg)
 
 #define clrsetbits_le32(addr, clear, set) writel((readl(addr) & ~(clear)) | (set), addr)
+void fpga_bridges(int enable);
+uint32_t fpga_mgr_stat(void);
+void fpga_mgr_ctrl_bits(uint32_t clear, uint32_t set);
 #define setbits_le32(addr, set)           writel( readl(addr) | (set), addr)
 #define clrbits_le32(addr, clear)         writel( readl(addr) & ~(clear), addr)
 
@@ -392,6 +396,12 @@ static void do_bridge(uint32_t enable)
 	}
 }
 
+void fpga_bridges(int enable) { do_bridge(enable ? 1 : 0); }
+uint32_t fpga_mgr_stat(void) { return readl(&fpgamgr_regs->stat); }
+void fpga_mgr_ctrl_bits(uint32_t clear, uint32_t set) { clrsetbits_le32(&fpgamgr_regs->ctrl, clear, set); }
+
+
+
 static int make_env(const char *name, const char *cfg)
 {
 	void* buf = shmem_map(0x1FFFF000, 0x1000);
@@ -428,6 +438,8 @@ int fpga_load_rbf(const char *name, const char *cfg, const char *xml)
 	OsdDisable();
 	static char path[1024];
 	int ret = 0;
+
+	bigmig_fpga_before_load(name, &cfg);   /* BigMig */
 
 	if(cfg)
 	{
@@ -487,6 +499,7 @@ int fpga_load_rbf(const char *name, const char *cfg, const char *xml)
 						p = (void*)(((uint8_t*)buf) + 16);
 					}
 					do_bridge(0);
+					bigmig_fpga_blank_soak();   // support/bigmig/
 					ret = socfpga_load(p, sz);
 					if (ret)
 					{
@@ -587,6 +600,8 @@ int fpga_get_hdmi_int()
 
 void reboot(int cold)
 {
+	bigmighd_quiesce(500);
+
 	sync();
 	fpga_core_reset(1);
 

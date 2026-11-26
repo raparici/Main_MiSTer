@@ -1771,7 +1771,7 @@ int ScanDirectory(char* path, int mode, const char *extension, int options, cons
 							isZip = 1;
 							found = 1;
 						}
-						if (!found && is_minimig() && !memcmp(extension, "HDF", 3))
+						if (!found && (is_minimig() || is_bigmig()) && !memcmp(extension, "HDF", 3))   /* BigMig */
 						{
 							found = !strcasecmp(de->d_name + strlen(de->d_name) - 4, ".iso");
 						}

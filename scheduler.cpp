@@ -1,6 +1,9 @@
 #include "scheduler.h"
+#include "support/bigmig/emu68_loader.h"
 #include <stdio.h>
+#include <time.h>
 #include "libco.h"
+#include "support/bigmig/emu68_amp.h"
 #include "menu.h"
 #include "user_io.h"
 #include "input.h"
@@ -64,6 +67,11 @@ static void scheduler_schedule(void)
 	}
 	else
 	{
+		if (emu68_amp_active())
+		{
+			struct timespec ts = { 0, emu68_launch_active() ? 5000 * 1000 : 300 * 1000 };
+			clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+		}
 		co_last = co_poll;
 		co_switch(co_poll);
 	}

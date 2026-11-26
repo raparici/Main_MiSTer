@@ -5,6 +5,7 @@ MAKEFLAGS += "-j $(shell nproc)"
 
 # using gcc version 10.2.1
 BASE    = arm-none-linux-gnueabihf
+VER_PREFIX = 10
 
 CC      = $(BASE)-gcc
 LD      = $(BASE)-ld
@@ -36,11 +37,15 @@ C_SRC =   $(wildcard *.c) \
 					$(wildcard ./lib/zstd/lib/common/*.c) \
 					$(wildcard ./lib/zstd/lib/decompress/*.c) \
           $(wildcard ./lib/libchdr/*.c) \
-          lib/libco/arm.c
+          lib/libco/arm.c \
+          support/bigmig/uaesnd_mixcore.c \
+          support/bigmig/mhi_decode_core0.c
+# support/ is globbed for *.cpp only: the two C sources of support/bigmig/ are listed here.
 
 CPP_SRC = $(wildcard *.cpp) \
           $(wildcard ./lib/serial_server/library/*.cpp) \
           $(wildcard ./support/*/*.cpp)
+
 
 IMG =     $(wildcard *.png)
 
@@ -64,6 +69,10 @@ endif
 ifeq ($(PROFILING),1)
 	DFLAGS += -DPROFILING
 endif
+
+BIGMIG_VERSION_STR ?= $(VER_PREFIX)-$(strip $(file <VERSION))
+DFLAGS	+= -DBIGMIG_VERSION_STR=\"$(BIGMIG_VERSION_STR)\"
+
 
 $(BUILDDIR)/$(PRJ): $(OBJ)
 	$(Q)$(info $@)

@@ -141,6 +141,7 @@ extern const uint32_t ide_io_max_size;
 extern uint8_t ide_buf[];
 
 void ide_print_regs(regs_t *regs);
+void ide_fake_rdb_block(struct drive_t *drive, uint32_t lba, void *dst);
 void ide_get_regs(ide_config *ide);
 void ide_set_regs(ide_config *ide);
 

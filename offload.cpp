@@ -1,6 +1,8 @@
 #include "offload.h"
 #include "profiling.h"
+#include "support/bigmig/emu68_amp.h"
 #include <pthread.h>
+#include <sched.h>
 #include <inttypes.h>
 #include <string.h>
 #include <stdio.h>
@@ -77,11 +79,20 @@ void offload_start()
 
 	pthread_attr_init(&attr);
 
-	// Set affinity to core #0 since main runs on core #1
 	cpu_set_t set;
 	CPU_ZERO(&set);
 	CPU_SET(0, &set);
 	pthread_attr_setaffinity_np(&attr, sizeof(set), &set);
+
+	if (emu68_amp_active())
+	{
+		struct sched_param sp;
+		memset(&sp, 0, sizeof(sp));
+		pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+		pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+		pthread_attr_setschedparam(&attr, &sp);
+		printf("[amp] offload worker: explicit SCHED_OTHER (no FIFO inheritance)\n");
+	}
 
 	pthread_create(&s_thread_handle, &attr, worker_thread, nullptr);
 }

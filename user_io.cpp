@@ -199,7 +199,7 @@ char *user_io_get_core_path(const char *suffix, int recheck)
 	static char tmp[1024] = {};
 	char *name = (ovr_name[0] && ovr_samedir) ? orig_name : core_name;
 
-	if (!suffix) suffix = (!strcasecmp(name, "minimig")) ? "Amiga" : name;
+	if (!suffix) suffix = (!strcasecmp(name, "minimig") || !strcasecmp(name, "bigmig")) ? "Amiga" : name;
 	if (recheck || strcmp(old_name, suffix) || !tmp[0])
 	{
 		strcpy(old_name, suffix);
@@ -482,6 +482,7 @@ void user_io_read_core_name()
 	else if (orig_name[0]) strcpy(core_name, p);
 
 	printf("Core name is \"%s\"\n", core_name);
+
 }
 
 int substrcpy(char *d, const char *s, char idx)
@@ -1475,6 +1476,7 @@ void user_io_init(const char *path, const char *xml)
 	user_io_read_confstr();
 	user_io_read_core_name();
 
+
 	if ((fpga_get_buttons() & BUTTON_OSD) && is_menu())
 	{
 		altcfg(0);
@@ -1499,6 +1501,8 @@ void user_io_init(const char *path, const char *xml)
 		printf("Current exec is %s, core requires exec %s\n", getappname(), main);
 		app_restart(path, xml, main);
 	}
+
+	bigmig_sidecar_ensure(path);
 
 	uint8_t hotswap[4] = {};
 	ide_reset(hotswap);
@@ -1548,7 +1552,7 @@ void user_io_init(const char *path, const char *xml)
 		name = user_io_create_config_name(1);
 		if (strlen(name) > 0)
 		{
-			if (!is_st() && !is_minimig())
+			if (!is_st() && !is_minimig() && !is_bigmig())   /* BigMig */
 			{
 				printf("Loading config %s\n", name);
 				memset(cur_status, 0, sizeof(cur_status));
@@ -1590,6 +1594,7 @@ void user_io_init(const char *path, const char *xml)
 					arcade_send_rom(xml);
 					if (ss_base) process_ss(xml);
 				}
+				else if (is_bigmig()) bigmig_core_init();   // support/bigmig/
 				else if (is_minimig())
 				{
 					printf("Identified Minimig V2 core");
@@ -1719,7 +1724,7 @@ void user_io_init(const char *path, const char *xml)
 		send_rtc(3);
 
 		// release reset
-		if (!is_minimig() && !is_st()) user_io_status_set("[0]", 0);
+		if (!is_minimig() && !is_st() && !is_bigmig()) user_io_status_set("[0]", 0);   /* BigMig */
 		if (xml && isXmlName(xml) == 1) arcade_check_error();
 
 		char cfg_errs[512];
@@ -1841,7 +1846,7 @@ void user_io_digital_joystick(unsigned char joystick, uint32_t map, int newdir)
 	if(use32) spi_w(map >> 16);
 	DisableIO();
 
-	if (!is_minimig() && joy_transl == 1 && newdir)
+	if (!is_minimig() && !is_bigmig() && joy_transl == 1 && newdir)   /* BigMig */
 	{
 		user_io_l_analog_joystick(joystick, (map & 2) ? 128 : (map & 1) ? 127 : 0, (map & 8) ? 128 : (map & 4) ? 127 : 0);
 	}
@@ -3083,6 +3088,7 @@ void user_io_send_buttons(char force)
 		//special reset for some cores
 		if (!user_io_osd_is_visible() && (key_map & BUTTON2) && !(map & BUTTON2))
 		{
+			if (is_bigmig()) { key_map = map; bigmig_reset_released(map); }   /* BigMig */
 			if (is_minimig()) minimig_reset();
 			if (is_megacd()) mcd_reset();
 			if (is_neogeo_cd()) neocd_reset();
@@ -3186,7 +3192,8 @@ void user_io_poll()
 
 	mac_poll();   // Mac SCSI family: Toolbox slot announce + deferred CD work
 
-	if (is_minimig())
+	if (is_bigmig()) bigmig_poll();   // support/bigmig/
+	else if (is_minimig())
 	{
 		//HDD & FDD query
 		unsigned char  c1, c2;
@@ -3573,7 +3580,7 @@ void user_io_poll()
 
 	static uint8_t leds = 0;
 
-	if (use_ps2ctl && !is_minimig() && !is_archie())
+	if (use_ps2ctl && !is_minimig() && !is_archie() && !is_bigmig())   /* BigMig */
 	{
 		leds |= (KBD_LED_FLAG_STATUS | KBD_LED_CAPS_CONTROL);
 
@@ -3808,9 +3815,9 @@ void user_io_poll()
 		}
 
 		res_timer = GetTimer(500);
-		if (!minimig_get_adjust())
+		if (!amiga_get_adjust())   /* BigMig */
 		{
-			if (is_minimig()) minimig_adjust_vsize(0);
+			amiga_adjust_vsize(0);   // support/bigmig/
 			video_mode_adjust();
 		}
 
@@ -3908,7 +3915,7 @@ static void send_keycode(unsigned short key, int press)
 			return;
 		}
 	}
-	if (is_minimig())
+	if (is_minimig() || is_bigmig())   /* BigMig */
 	{
 		if (press > 1) return;
 
@@ -3936,11 +3943,11 @@ static void send_keycode(unsigned short key, int press)
 		}
 
 		code &= 0xff;
-		if (minimig_get_adjust())
+		if (amiga_get_adjust())   // support/bigmig/
 		{
 			if (code == 0x44)
 			{
-				minimig_set_adjust(0);
+				amiga_set_adjust(0);   // support/bigmig/
 				res_timer = 0;
 				return;
 			}
@@ -3949,11 +3956,12 @@ static void send_keycode(unsigned short key, int press)
 			{
 				Info("Canceled");
 				res_timer = 0;
-				minimig_set_adjust(2);
+				amiga_set_adjust(2);   // support/bigmig/
 				return;
 			}
 			code |= OSD;
 		}
+
 
 		// send immediately if possible
 		if (CheckTimer(kbd_timer) && (kbd_fifo_w == kbd_fifo_r))
@@ -4122,7 +4130,7 @@ void user_io_mouse(unsigned char b, int16_t x, int16_t y, int16_t w)
 	switch (core_type)
 	{
 	case CORE_TYPE_8BIT:
-		if (is_minimig())
+		if (is_minimig() || is_bigmig())   /* BigMig */
 		{
 			spi_uio_cmd_cont(UIO_MOUSE);
 			spi8((x < -127) ? -127 : (x > 127) ? 127 : x);
@@ -4235,7 +4243,8 @@ void user_io_check_reset(unsigned short modifiers, char useKeys)
 		switch (core_type)
 		{
 		case CORE_TYPE_8BIT:
-			if(is_minimig()) minimig_reset();
+			if (is_bigmig()) bigmig_reset();   // support/bigmig/
+			else if(is_minimig()) minimig_reset();
 			else kbd_reset = 1;
 			break;
 		}
@@ -4254,6 +4263,8 @@ void user_io_osd_key_enable(char on)
 	if (cfg.log_file_entry) MakeFile("/tmp/OSD_VISIBLE", on ? "1" : "0");
 	input_switch(-1);
 }
+
+
 
 void user_io_kbd(uint16_t key, int press)
 {
@@ -4444,3 +4455,5 @@ uint16_t user_io_get_sdram_cfg()
 {
 	return sdram_cfg;
 }
+
+#include "support/bigmig/bigmig_user_io.inc"   // support/bigmig/

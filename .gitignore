@@ -29,3 +29,6 @@ host
 .vs
 MiSTer
 /bin
+.DS_Store
+builds/*
+!builds/README.md
