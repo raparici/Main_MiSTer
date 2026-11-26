@@ -189,7 +189,7 @@ vhd_error validate(drive_t *drive, uint8_t sectors, uint8_t heads, uint16_t cyli
 
 	if (drive->f->size != config_size) 
 	{
-		printf("config override: new size %lli\n", config_size);
+		printf("config override: new size %lli\n", (long long)config_size);
 		drive->total_sectors = config_size / 512;
 	}
 	return VHD_NOERROR;
