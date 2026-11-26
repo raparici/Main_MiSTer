@@ -2860,7 +2860,7 @@ static void setup_deadzone(struct input_event* ev, int dev)
 		if (!cfg_line || !strlen(cfg_line)) break;
 
 		uint32_t cfg_vidpid, cfg_deadzone;
-		size_t scan_pos;
+		size_t scan_pos = 0;   // %n stores an int: on a 64-bit host the upper half would be read uninitialised
 		char vp;
 
 		if ((sscanf(cfg_line, cfg_format, cfg_uid, &cfg_deadzone, &scan_pos) < 2) ||
