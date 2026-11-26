@@ -96,104 +96,105 @@
 #define ST_LINKFILE -4
 #define ST_PIPEFILE -5
 
+#include <stdint.h>
 #pragma pack(push, 1)
 
 struct GenericRequestResponse
 {
-	long sz;
+	int32_t sz;
 	union
 	{
 		struct
 		{
-			long type;
-			long key;
+			int32_t type;
+			int32_t key;
 		};
 
 		struct
 		{
-			long success;
-			long error_code;
+			int32_t success;
+			int32_t error_code;
 		};
 	};
 };
 
 struct LocateObjectRequest
 {
-	long sz;
-	long type;
-	long key;
-	long mode;
+	int32_t sz;
+	int32_t type;
+	int32_t key;
+	int32_t mode;
 	char name[1];
 };
 
 struct LocateObjectResponse
 {
-	long sz;
-	long success;
-	long error_code;
-	long key;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
+	int32_t key;
 };
 
 struct FreeLockRequest
 {
-	long sz;
-	long type;
-	long key;
+	int32_t sz;
+	int32_t type;
+	int32_t key;
 };
 
 struct FreeLockResponse
 {
-	long sz;
-	long success;
-	long error_code;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
 };
 
 struct CopyDirRequest
 {
-	long sz;
-	long type;
-	long key;
+	int32_t sz;
+	int32_t type;
+	int32_t key;
 };
 
 struct CopyDirResponse
 {
-	long sz;
-	long success;
-	long error_code;
-	long key;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
+	int32_t key;
 };
 
 struct ParentRequest
 {
-	long sz;
-	long type;
-	long key;
+	int32_t sz;
+	int32_t type;
+	int32_t key;
 };
 
 struct ParentResponse
 {
-	long sz;
-	long success;
-	long error_code;
-	long key;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
+	int32_t key;
 };
 
 struct ExamineObjectRequest
 {
-	long sz;
-	long type;
-	long key;
-	long disk_key;
+	int32_t sz;
+	int32_t type;
+	int32_t key;
+	int32_t disk_key;
 };
 
 struct ExamineObjectResponse
 {
-	long sz;
-	long success;
-	long error_code;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
 
-	long disk_key;
-	long entry_type;
+	int32_t disk_key;
+	int32_t entry_type;
 	int size;
 	int protection;
 	int date[3];
@@ -202,106 +203,106 @@ struct ExamineObjectResponse
 
 struct FindXxxRequest
 {
-	long sz;
-	long type;
-	long key;
+	int32_t sz;
+	int32_t type;
+	int32_t key;
 	char name[1];
 };
 
 struct FindXxxResponse
 {
-	long sz;
-	long success;
-	long error_code;
-	long arg1;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
+	int32_t arg1;
 };
 
 struct ReadRequest
 {
-	long sz;
-	long type;
-	long arg1;
+	int32_t sz;
+	int32_t type;
+	int32_t arg1;
 	int address;
 	int length;
 };
 
 struct ReadResponse
 {
-	long sz;
-	long success;
-	long error_code;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
 	int actual;
 };
 
 struct WriteRequest
 {
-	long sz;
-	long type;
-	long arg1;
+	int32_t sz;
+	int32_t type;
+	int32_t arg1;
 	int address;
 	int length;
 };
 
 struct WriteResponse
 {
-	long sz;
-	long success;
-	long error_code;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
 	int actual;
 };
 
 struct SeekRequest
 {
-	long sz;
-	long type;
-	long arg1;
+	int32_t sz;
+	int32_t type;
+	int32_t arg1;
 	int new_pos;
 	int mode;
 };
 
 struct SeekResponse
 {
-	long sz;
-	long success;
-	long error_code;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
 	int old_pos;
 };
 
 struct EndRequest
 {
-	long sz;
-	long type;
-	long arg1;
+	int32_t sz;
+	int32_t type;
+	int32_t arg1;
 };
 
 struct EndResponse
 {
-	long sz;
-	long success;
-	long error_code;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
 };
 
 struct DeleteObjectRequest
 {
-	long sz;
-	long type;
-	long key;
+	int32_t sz;
+	int32_t type;
+	int32_t key;
 	char name[1];
 };
 
 struct DeleteObjectResponse
 {
-	long sz;
-	long success;
-	long error_code;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
 };
 
 struct RenameObjectRequest
 {
-	long sz;
-	long type;
-	long key;
-	long target_dir;
+	int32_t sz;
+	int32_t type;
+	int32_t key;
+	int32_t target_dir;
 	unsigned char name_len;
 	unsigned char new_name_len;
 	char name[1];
@@ -309,89 +310,89 @@ struct RenameObjectRequest
 
 struct RenameObjectResponse
 {
-	long sz;
-	long success;
-	long error_code;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
 };
 
 struct CreateDirRequest
 {
-	long sz;
-	long type;
-	long key;
+	int32_t sz;
+	int32_t type;
+	int32_t key;
 	char name[1];
 };
 
 struct CreateDirResponse
 {
-	long sz;
-	long success;
-	long error_code;
-	long key;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
+	int32_t key;
 };
 
 struct SetProtectRequest
 {
-	long sz;
-	long type;
-	long key;
-	long mask;
+	int32_t sz;
+	int32_t type;
+	int32_t key;
+	int32_t mask;
 	char name[1];
 };
 
 struct SetProtectResponse
 {
-	long sz;
-	long success;
-	long error_code;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
 };
 
 struct SetCommentRequest
 {
-	long sz;
-	long type;
-	long key;
+	int32_t sz;
+	int32_t type;
+	int32_t key;
 	unsigned char name_len;
 	unsigned char comment_len;
 };
 
 struct SetCommentResponse
 {
-	long sz;
-	long success;
-	long error_code;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
 };
 
 struct SameLockRequest
 {
-	long sz;
-	long type;
-	long key1;
-	long key2;
+	int32_t sz;
+	int32_t type;
+	int32_t key1;
+	int32_t key2;
 };
 
 struct SameLockResponse
 {
-	long sz;
-	long success;
-	long error_code;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
 };
 
 struct ExamineFhRequest
 {
-	long sz;
-	long type;
-	long arg1;
+	int32_t sz;
+	int32_t type;
+	int32_t arg1;
 };
 
 struct ExamineFhResponse
 {
-	long sz;
-	long success;
-	long error_code;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
 
-	long disk_key;
-	long entry_type;
+	int32_t disk_key;
+	int32_t entry_type;
 	int size;
 	int protection;
 	int date[3];
@@ -400,21 +401,21 @@ struct ExamineFhResponse
 
 struct DiskInfoRequest
 {
-	long sz;
-	long type;
-	long key;
-	long dummy1;
-	long dummy2;
+	int32_t sz;
+	int32_t type;
+	int32_t key;
+	int32_t dummy1;
+	int32_t dummy2;
 };
 
 struct DiskInfoResponse
 {
-	long sz;
-	long success;
-	long error_code;
-	unsigned long total;
-	unsigned long used;
-	long update;
+	int32_t sz;
+	int32_t success;
+	int32_t error_code;
+	uint32_t      total;
+	uint32_t      used;
+	int32_t update;
 };
 
 #pragma pack(pop)
