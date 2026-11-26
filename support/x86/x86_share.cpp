@@ -43,7 +43,16 @@
 #include "../../cfg.h"
 #include "../../shmem.h"
 
+#ifndef MISTER_DE25
 #define SHMEM_ADDR      0x300CE000
+#else
+#include "../../de25/de25_devmem.h"
+/* DE25 (Ruben Aparicio @raparici): the DE10's window with address bit 31 set (see x86.cpp). It is a /dev/mem
+   Device mapping, and process_request() works on it with unaligned fields and memcpy: each request is copied
+   into normal memory, served there, and its answer copied back before the acknowledge -- as Retro25's patch 0009
+   (worstcasebc/Retro25) does. Not yet run on the board. */
+#define SHMEM_ADDR      0xB00CE000u
+#endif
 #define SHMEM_SIZE      0x2000
 static uint8_t *shmem = 0;
 
@@ -1186,8 +1195,19 @@ void x86_share_poll()
 
 			if (((req_id >> 16) & 0xFFFF) == 0xA55A && ((req_id + 77) & 0xFF) == ((req_id >> 8) & 0xFF))
 			{
+#ifndef MISTER_DE25
 				process_request(shmem + REQUEST_BUFFER);
 				*(uint16_t*)(shmem + REQUEST_FLG + 2) = (uint16_t)req_id;
+#else
+				static uint8_t frame[SHMEM_SIZE - REQUEST_BUFFER] __attribute__((aligned(8)));
+				de25_devmem_copy_from(frame, shmem + REQUEST_BUFFER, sizeof(frame));
+				int reslen = process_request(frame);
+				uint32_t n = HDRLEN + (reslen > 0 ? (uint32_t)reslen : 0);
+				if (n > sizeof(frame)) n = sizeof(frame);
+				de25_devmem_copy_to(shmem + REQUEST_BUFFER, frame, n);
+				__sync_synchronize();   // the answer before the acknowledge
+				*(volatile uint16_t*)(shmem + REQUEST_FLG + 2) = (uint16_t)req_id;
+#endif
 			}
 		}
 	}

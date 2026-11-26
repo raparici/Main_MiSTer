@@ -20,6 +20,9 @@ void mhi_core0_mix(short *dst, unsigned frames, int replace);
 
 void mhi_core0_set_sink_lead(unsigned frames);
 
+#ifdef BIGMIG_DE25
+void mhi_core0_map_de25(int amp_fd);
+#endif
 #ifdef __cplusplus
 }
 #endif

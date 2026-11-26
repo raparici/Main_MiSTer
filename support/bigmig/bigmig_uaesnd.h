@@ -10,5 +10,8 @@
 
 void bigmig_uaesnd_start(void);
 void bigmig_uaesnd_stop(void);
+#ifdef BIGMIG_DE25
+void bigmig_uaesnd_start_de25(int amp_fd);
+#endif
 
 #endif

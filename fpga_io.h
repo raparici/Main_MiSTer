@@ -38,6 +38,9 @@ int fpga_load_rbf(const char *name, const char *cfg = 0, const char *xml = 0);
 
 void reboot(int cold);
 void app_restart(const char *path, const char *xml = 0, const char *exe = 0);
+#ifdef MISTER_DE25
+void de25_main_restart(const char *path, const char *xml = 0);
+#endif
 char *getappname();
 
 void fpga_wait_to_reset();

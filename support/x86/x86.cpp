@@ -39,6 +39,9 @@
 #include "../../shmem.h"
 #include "../../ide.h"
 #include "x86_share.h"
+#ifdef MISTER_DE25
+#include "../../de25/de25_devmem.h"
+#endif
 
 #define FDD0_BASE   0xF200
 #define FDD1_BASE   0xF300
@@ -46,7 +49,17 @@
 
 #define CFG_VER     3
 
+#ifndef MISTER_DE25
 #define SHMEM_ADDR  0x30000000
+#else
+/* DE25 (Ruben Aparicio @raparici): the guest RAM window is the DE10's 0x30000000 with address bit 31 set
+   (the DE25 framework's DDR arbiter, see user_io.cpp's save-state window). It is a /dev/mem Device mapping:
+   fills and ROM loads go through Device-safe copies, and every DMA word is acknowledged (fpga_spi):
+   the DE25 gateware has no write handshake for the fast block transfers. The same safety contract as Retro25's
+   patches 0006 / 0009 (worstcasebc/Retro25) and Ahmad's MiSTer-DE25-Nano 0030 / 0031. ao486 is not on the
+   BigMig card: this is written to build and not to fault, and has not run on the board. */
+#define SHMEM_ADDR  0xB0000000u
+#endif
 
 #define IOWR(base, reg, value) x86_dma_set((base) + (reg), value)
 
@@ -263,11 +276,19 @@ static void x86_dma_set(uint32_t address, uint32_t data)
 static void x86_dma_sendbuf(uint32_t address, uint32_t length, uint32_t *data)
 {
 	EnableIO();
+#ifdef MISTER_DE25
+	spi_w(UIO_DMA_WRITE);
+	spi_w((uint16_t)address);
+	spi_w(0);
+
+	if(address < FDD0_BASE) spi_write((const uint8_t*)data, length * 4, 1);
+#else
 	fpga_spi_fast(UIO_DMA_WRITE);
 	fpga_spi_fast(address);
 	fpga_spi_fast(0);
 
 	if(address < FDD0_BASE) fpga_spi_fast_block_write((uint16_t*)data, length * 2);
+#endif
 	else
 	{
 		uint8_t *buf = (uint8_t*)data;
@@ -280,11 +301,19 @@ static void x86_dma_sendbuf(uint32_t address, uint32_t length, uint32_t *data)
 static void x86_dma_recvbuf(uint32_t address, uint32_t length, uint32_t *data)
 {
 	EnableIO();
+#ifdef MISTER_DE25
+	spi_w(UIO_DMA_READ);
+	spi_w((uint16_t)address);
+	spi_w(0);
+
+	if (address < FDD0_BASE) spi_read((uint8_t*)data, length * 4, 1);
+#else
 	fpga_spi_fast(UIO_DMA_READ);
 	fpga_spi_fast(address);
 	fpga_spi_fast(0);
 
 	if (address < FDD0_BASE) fpga_spi_fast_block_read((uint16_t*)data, length * 2);
+#endif
 	else if (address == FDD0_BASE)
 	{
 		while (length--) *data++ = spi_w(0);
@@ -303,7 +332,11 @@ static int mem_set(uint32_t offset, uint8_t fill_byte, uint32_t size)
 	void *buf = shmem_map(SHMEM_ADDR + offset, size);
 	if (!buf) return 0;
 
+#ifndef MISTER_DE25
 	memset(buf, fill_byte, size);
+#else
+	de25_devmem_fill(buf, fill_byte, size);
+#endif
 	shmem_unmap(buf, size);
 
 	return 1;
@@ -318,6 +351,28 @@ static int load_rom(const char* name, uint32_t mem_offset)
 
 	uint32_t size = f.size;
 
+#ifdef MISTER_DE25
+	// the whole ROM into a heap buffer first; a short read fails the load
+	uint8_t *rom = (uint8_t *)malloc(size);
+	if (!rom)
+	{
+		printf("BIOS: no memory for %s (%u bytes)\n", name, size);
+		FileClose(&f);
+		return 0;
+	}
+	int got = FileReadAdv(&f, rom, size);
+	FileClose(&f);
+	if (got != (int)size)
+	{
+		printf("BIOS: short read of %s (%d of %u bytes): not loaded\n", name, got, size);
+		free(rom);
+		return 0;
+	}
+	int ok = shmem_put(SHMEM_ADDR + mem_offset, size, rom);   // Device-safe (shmem.cpp)
+	free(rom);
+	if (!ok) printf("BIOS: cannot map the guest window for %s\n", name);
+	return ok;
+#else
 	void *buf = shmem_map(SHMEM_ADDR + mem_offset, size);
 	if (!buf)
 	{
@@ -331,6 +386,7 @@ static int load_rom(const char* name, uint32_t mem_offset)
 
 	FileClose(&f);
 	return 1;
+#endif
 }
 
 #define FDD_TYPE_NONE 0
@@ -546,8 +602,20 @@ void x86_init()
 		mem_set(0xA0000, 0xFF, 0x60000); // Fill UMA (640 kb - 1 Mb) with 0xFF
 		mem_set(0xA0000, 0x00, 0x20000); // Clear Video RAM
 		mem_set(0xCE000, 0x00, 0x2000);  // Clear shr_rgn
+#ifndef MISTER_DE25
 		load_rom(user_io_make_filepath(home, "boot1.rom"), 0xC0000); // Video BIOS ROM
 		load_rom(user_io_make_filepath(home, "boot0.rom"), 0xF0000); // BIOS ROM
+#else
+		if (!load_rom(user_io_make_filepath(home, "boot1.rom"), 0xC0000)) // Video BIOS ROM
+			printf("x86: no video BIOS (boot1.rom) loaded\n");
+		int bios = 0;
+		for (int i = 0; i < 3 && !bios; i++)
+		{
+			if (i) usleep(200000);
+			bios = load_rom(user_io_make_filepath(home, "boot0.rom"), 0xF0000); // BIOS ROM
+		}
+		if (!bios) printf("x86: the system BIOS (boot0.rom) could not be loaded after 3 tries\n");
+#endif
 	}
 
 	uint16_t cfg = ide_check();

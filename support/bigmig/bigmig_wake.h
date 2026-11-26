@@ -29,6 +29,9 @@ struct bigmig_wake_cfg {
 	int park_ms;       /* idle time (since the last re-arming request) before a thread parks                  */
 	int safety_ms;     /* the longest a parked thread sleeps without a kick                                   */
 	int stats;         /* 1 = the HD thread publishes its wake statistics once a second (diagnostic builds)   */
+#ifdef BIGMIG_DE25
+	int hotwait;
+#endif
 };
 
 #define BIGMIG_WAKE_PARK_MS_DEFAULT    20
@@ -41,8 +44,17 @@ static inline void bigmig_wake_cfg_defaults(struct bigmig_wake_cfg *c)
 	c->park_ms   = BIGMIG_WAKE_PARK_MS_DEFAULT;
 	c->safety_ms = BIGMIG_WAKE_SAFETY_MS_DEFAULT;
 	c->stats     = 0;
+#ifdef BIGMIG_DE25
+	c->hotwait   = 1;
+#endif
 }
 
+#ifdef BIGMIG_DE25
+/* Parse "key=value" lines into *c (keys it does not name keep their value; unknown keys and bad values are
+ * ignored, so a typo can never turn a setting on).  Keys: rearm=all|rw  wake=poll|kick  park_ms=1..10000
+ * safety_ms=1..1000  stats=0|1  hot=sleep|wait (hdbounce).  '#' starts a comment.  Returns the number of keys applied. */
+#else
+#endif
 static inline int bigmig_wake_cfg_parse(const char *text, struct bigmig_wake_cfg *c)
 {
 	int applied = 0;
@@ -74,6 +86,13 @@ static inline int bigmig_wake_cfg_parse(const char *text, struct bigmig_wake_cfg
 			if (!strcmp(v, "poll")) { c->kick = 0; applied++; }
 			else if (!strcmp(v, "kick")) { c->kick = 1; applied++; }
 		}
+#ifdef BIGMIG_DE25
+		else if (!strcmp(k, "hot"))     /* hdbounce: hot=sleep|wait */
+		{
+			if (!strcmp(v, "sleep")) { c->hotwait = 0; applied++; }
+			else if (!strcmp(v, "wait")) { c->hotwait = 1; applied++; }
+		}
+#endif
 		else if (!strcmp(k, "park_ms") || !strcmp(k, "safety_ms") || !strcmp(k, "stats"))
 		{
 			char *end; long x = strtol(v, &end, 10);
@@ -110,6 +129,12 @@ struct bigmig_waiter {
 	volatile uint64_t kick_ns;          /* CLOCK_MONOTONIC of the last kick                       (kicker)  */
 	volatile uint32_t kick_lat_max_us;  /* kick -> thread running, max                            (thread)  */
 	volatile uint64_t kick_lat_sum_us;
+#ifdef BIGMIG_DE25
+	/* hdbounce: the hot wait (hot=wait) */
+	volatile uint32_t hot_aborts;       /* a request found by the re-check, no wait               (thread)  */
+	volatile uint32_t hot_fd_wakes;     /* the wait ended by the eventfd (a doorbell)             (thread)  */
+	volatile uint32_t hot_timeouts;     /* the wait ended by its timeout (the poll cadence)       (thread)  */
+#endif
 };
 
 static inline void bigmig_waiter_init(struct bigmig_waiter *w, int rfd, int wfd)
@@ -173,6 +198,25 @@ static inline int bigmig_waiter_park(struct bigmig_waiter *w, int timeout_ms)
 	return 2;
 }
 
+#ifdef BIGMIG_DE25
+static inline int bigmig_waiter_hotwait(struct bigmig_waiter *w, uint32_t timeout_ns)
+{
+	bigmig_waiter_drain(w);
+	BW_FENCE();
+	if (bigmig_waiter_pending(w)) { w->hot_aborts++; return 0; }
+	struct pollfd p;
+	p.fd = w->rfd; p.events = POLLIN; p.revents = 0;
+#ifdef __linux__
+	struct timespec ts = { 0, (long)timeout_ns };
+	int r = ppoll(&p, 1, &ts, NULL);
+#else
+	int r = poll(&p, 1, (int)((timeout_ns + 999999u) / 1000000u));    /* a host without ppoll: 1 ms granularity */
+#endif
+	if (r > 0) { w->hot_fd_wakes++; return 1; }
+	w->hot_timeouts++;
+	return 2;
+}
+#endif
 /* Write the eventfd if, and only if, the thread is parked (one kick per park: the CAS). */
 static inline void bigmig_waiter_kick(struct bigmig_waiter *w)
 {

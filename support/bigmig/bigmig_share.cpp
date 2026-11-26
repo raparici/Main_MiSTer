@@ -11,6 +11,9 @@
 #include "bigmig_wake.h"
 #include "bigmig_wake_rt.h"
 #include <stdio.h>
+#ifdef BIGMIG_DE25
+#include <stdarg.h>   /* the trace's printf */
+#endif
 #include <string.h>
 #include <stdbool.h>
 #include <sys/stat.h>
@@ -38,6 +41,43 @@
 #define SHMEM_ADDR      0x27FF4000
 #define SHMEM_SIZE      0x2000
 static uint8_t *shmem = 0;
+#ifdef BIGMIG_DE25
+
+#include <sys/mman.h>
+#include <stdlib.h>   /* atoi: the zc= setting */
+#include "../../de25/include/bigmig_de25.h"
+#include "de25/bm25_affinity.h"
+#include "de25/bm25_doorbell.h"
+#undef SHMEM_ADDR
+#undef SHMEM_SIZE
+#define SHMEM_ADDR      ((uint32_t)BM25_SHARE_PA)
+#define SHMEM_SIZE      ((uint32_t)BM25_SHARE_SIZE)
+static uint8_t *s_de25_win = 0;
+#define SHARE_DB_MBOX_OFF   0xC00u      /* = de25_sharedb.c SHDB_MBOX_OFF                       */
+#define SHARE_DB_HEAD_OFF   0x300u      /* in the mailbox: a READ's head scratch, 128 bytes      */
+#define SHARE_DB_TAIL_OFF   0x380u      /* in the mailbox: a READ's tail scratch, 64 bytes       */
+#define SHARE_DB_HEAD_MAX   128u
+#define SHARE_DB_TAIL_MAX   64u
+#define SHARE_LEVER_FILE    "/media/fat/config/bigmig-share.txt"
+static uint8_t *s_de25_z3 = 0, *s_de25_z3b = 0;
+static volatile int s_de25_zc = 0;      /* the zero-copy setting (zc=), as read at the last launch */
+static void *de25_share_map(uint32_t pa, uint32_t len)
+{
+	if (pa == SHMEM_ADDR && len == SHMEM_SIZE) return s_de25_win;
+	if (s_de25_win && pa == SHMEM_ADDR + SHARE_DB_MBOX_OFF && len <= 0x1000u - SHARE_DB_MBOX_OFF)
+		return s_de25_win + SHARE_DB_MBOX_OFF;
+	if (pa == (uint32_t)BM25_FAST_Z3_PA && len == (uint32_t)BM25_FAST_Z3_SIZE) return s_de25_z3;
+	if (pa == (uint32_t)BM25_FAST_Z3B_PA && len == (uint32_t)BM25_FAST_Z3B_SIZE) return s_de25_z3b;
+	return NULL;
+}
+#define shmem_map(pa, len) de25_share_map((pa), (len))
+
+#endif
+#ifdef BIGMIG_DE25
+static volatile int s_led_req = 0;
+#undef DISKLED_ON
+#define DISKLED_ON (s_led_req = 1)
+#endif
 
 #define REQUEST_FLG     0      // 4B
 #define REQUEST_BUFFER  4      // ~512B
@@ -203,6 +243,61 @@ static void share_count_rw_unknown(void) {}
 static void share_count_end(int known) { (void)known; }
 static void share_count_delete(int ret, int err) { (void)ret; (void)err; }
 
+#ifdef BIGMIG_DE25
+static void fold_case(char *str)
+{
+	static int reported = 0;
+	struct stat st;
+	if (!lstat(str, &st)) return;
+
+	char *cur = str + baselen;
+	while (*cur == '/')
+	{
+		char *comp = cur + 1;
+		char *next = strchr(comp, '/');
+		if (next) *next = 0;
+
+		if (*comp && lstat(str, &st))
+		{
+			bool found = false;
+			size_t clen = strlen(comp);
+			comp[-1] = 0;
+			DIR *d = opendir(str);
+			comp[-1] = '/';
+			if (d)
+			{
+				struct dirent *de;
+				while ((de = readdir(d)) != NULL)
+				{
+					if (strlen(de->d_name) == clen && !strcasecmp(de->d_name, comp))
+					{
+						if (reported < 100)
+						{
+							printf("share: case %s -> %s\n", comp, de->d_name);
+							reported++;
+						}
+						memcpy(comp, de->d_name, clen);
+						found = true;
+						break;
+					}
+				}
+				closedir(d);
+			}
+
+			if (!found)
+			{
+				if (next) *next = '/';
+				return;
+			}
+		}
+
+		if (!next) return;
+		*next = '/';
+		cur = next;
+	}
+}
+
+#endif
 static char* find_path(uint32_t key, const char *name)
 {
 	dbg_print("find_path(%d, %s)\n", key, name);
@@ -294,6 +389,9 @@ static char* find_path(uint32_t key, const char *name)
 
 	dbg_print("Converted path: %s\n", str);
 
+#ifdef BIGMIG_DE25
+	if (str[0]) fold_case(str);
+#endif
 	if (str[0])
 	{
 		char *p = strrchr(str, '/');
@@ -328,6 +426,23 @@ static void fill_date(time_t time, int date[3])
 #define ACTION_MISTER_HELLO 0x4D534801   /* 'MSH' + 1, vendor-private, clear of DOS actions */
 #define SHARE_CAP_DOORBELL  0x00000001u
 static int share_doorbell_ready(void);
+#ifdef BIGMIG_DE25
+#endif
+#ifdef BIGMIG_DE25
+#define s_trace ((FILE *)0)
+/* the abandoned-doorbell undo (share_doorbell_once), on unless "undo=0" */
+static volatile int s_undo = 1;
+/* A NEW, complete window request is posted: the same test share_serve_once() makes before it serves one (the id moved
+ * and the 0x5AA5 / id-77 shape holds -- the guest writes the 0xA55A half first, then the id). */
+static int __attribute__((unused)) share_db_window_posted(const volatile uint8_t *win, uint32_t win_last)
+{
+	uint32_t req_id = *(const volatile uint32_t *)(win + REQUEST_FLG);
+	if ((uint16_t)win_last == (uint16_t)req_id) return 0;
+	return ((req_id >> 16) & 0xFFFF) == 0x5AA5 && ((req_id - 77) & 0xFF) == ((req_id >> 8) & 0xFF);
+}
+#define share_trace(...)        do { } while (0)
+#define share_trace_write(...)  do { } while (0)
+#endif
 
 static int process_request(void *reqres_buffer)
 {
@@ -704,6 +819,9 @@ static int process_request(void *reqres_buffer)
 				break;
 			}
 			share_count_open_ok();
+#ifdef BIGMIG_DE25
+			share_trace("O key %u type %d %s", key, rtype, name);
+#endif
 
 			res->arg1 = SWAP_INT(key);
 			ret = 0;
@@ -753,7 +871,13 @@ static int process_request(void *reqres_buffer)
 			DISKLED_ON;
 			uint32_t length = SWAP_INT(req->length);
 			if (length > 0x1000) length = 0x1000;
+#ifdef BIGMIG_DE25
+			share_trace_write("win", key, &open_file_handles[key], shmem + DATA_BUFFER, length, 0);
+#endif
 			length = FileWriteAdv(&open_file_handles[key], shmem + DATA_BUFFER, length);
+#ifdef BIGMIG_DE25
+			if (s_trace && (int)length <= 0) share_trace("WFAIL win key %u ret %d", key, (int)length);
+#endif
 
 			res->actual = SWAP_INT(length);
 			ret = 0;
@@ -784,6 +908,10 @@ static int process_request(void *reqres_buffer)
 			if (mode == OFFSET_END) origin = SEEK_END;
 
 			ret = FileSeek(&open_file_handles[key], new_pos, origin);
+#ifdef BIGMIG_DE25
+			share_trace("S key %u mode %d pos %d old %d -> %lld ok %d", key, mode, new_pos, old_pos,
+			            (long long)open_file_handles[key].offset, ret);
+#endif
 
 			dbg_print("  mode: %d\n", mode);
 			dbg_print("  old_pos: %d\n", old_pos);
@@ -808,6 +936,10 @@ static int process_request(void *reqres_buffer)
 
 			if (open_file_handles.find(key) != open_file_handles.end())
 			{
+#ifdef BIGMIG_DE25
+				share_trace("E key %u off %lld size %lld", key, (long long)open_file_handles[key].offset,
+				            (long long)open_file_handles[key].size);
+#endif
 				FileClose(&open_file_handles[key]);
 				open_file_handles.erase(key);
 				share_count_end(1);
@@ -1025,6 +1157,11 @@ static uint32_t share_serve_once(uint8_t *sh, uint32_t last)
 	dbg_print("new req: %08X\n", req_id);
 	if (((req_id>>16) & 0xFFFF) == 0x5AA5 && ((req_id - 77) & 0xFF) == ((req_id >> 8) & 0xFF))
 	{
+#ifdef BIGMIG_DE25
+#endif
+#ifdef BIGMIG_DE25
+		__sync_synchronize();
+#endif
 		pthread_mutex_lock(&share_lock);
 		process_request(sh + REQUEST_BUFFER);
 		__sync_synchronize();
@@ -1036,6 +1173,14 @@ static uint32_t share_serve_once(uint8_t *sh, uint32_t last)
 
 void bigmig_share_poll()
 {
+#ifdef BIGMIG_DE25
+	if (s_led_req)
+	{
+		s_led_req = 0;
+		diskled_on();
+	}
+
+#endif
 	if (share_thread_active) return;          /* the RT thread owns it - do not race */
 
 	if (!shmem)
@@ -1050,6 +1195,16 @@ void bigmig_share_poll()
 	}
 }
 
+#ifdef BIGMIG_DE25
+/* the zero-copy mailbox in the window's request page, the two Z3 cards (no Z2 card here; the DE10's Z2 names
+ * hold the second Z3 card, as in bigmighd.cpp), the announcement 'FW64' (the edge split, see share_doorbell_once). */
+#define SHARE_MBOX_ADDR   (SHMEM_ADDR + SHARE_DB_MBOX_OFF)
+#define SHARE_MBOX_SIZE   (0x1000u - SHARE_DB_MBOX_OFF)
+#define FASTRAM_Z2_PHYS   ((uint32_t)BM25_FAST_Z3B_PA)
+#define FASTRAM_Z2_SIZE   ((uint32_t)BM25_FAST_Z3B_SIZE)
+#define FASTRAM_Z3_PHYS   ((uint32_t)BM25_FAST_Z3_PA)
+#define FASTRAM_Z3_SIZE   ((uint32_t)BM25_FAST_Z3_SIZE)
+#else
 #define SHARE_MBOX_ADDR   0x27FF3000u
 #define SHARE_MBOX_SIZE   0x1000u
 #define SHARE_MBOX_MAGIC  0x53484442u      /* 'SHDB' */
@@ -1059,6 +1214,12 @@ void bigmig_share_poll()
 #define FASTRAM_Z2_SIZE   0x00800000u
 #define FASTRAM_Z3_PHYS   0x2A000000u
 #define FASTRAM_Z3_SIZE   0x10000000u
+#endif
+#ifdef BIGMIG_DE25
+#define SHARE_MBOX_MAGIC  0x53484442u      /* 'SHDB' */
+#define SHARE_DB_READ     1u
+#define SHARE_DB_WRITE    2u
+#endif
 #define ZZ9000_VRAM_PHYS        0x23800000u   /* Emu68-A9 zz9000_board.c ZZ9000_VRAM_PHYS     */
 #define ZZ9000_BACKING_BYTES    0x04000000u   /* Emu68-A9 zz9000_board.c ZZ9000_BACKING_BYTES */
 #define ZZ9000_REGPAGE_BYTES    0x00010000u   /* the register page at board offset 0: not memory */
@@ -1067,8 +1228,13 @@ void bigmig_share_poll()
 #define ZZ9000_VRAM_DMA_SIZE    (ZZ9000_VRAM_DMA_END - ZZ9000_VRAM_DMA_PHYS)
 
 static volatile uint32_t *s_dbox = 0;
+#ifdef BIGMIG_DE25
+#define SHARE_DB_FW_CAP   0x46573634u      /* 'FW64': de25_sharedb.c, the edge split -- never the DE10's 'FWDB' */
+static int share_doorbell_ready(void) { return s_de25_zc && s_dbox != 0 && SWAP_INT(s_dbox[10]) == SHARE_DB_FW_CAP; }
+#else
 #define SHARE_DB_FW_CAP   0x46574442u      /* 'FWDB' in mailbox word [10], native (big-endian) store */
 static int share_doorbell_ready(void) { return s_dbox != 0 && SWAP_INT(s_dbox[10]) == SHARE_DB_FW_CAP; }
+#endif
 static uint8_t *s_z2 = 0, *s_z3 = 0;
 static uint8_t *s_vram = 0;
 
@@ -1084,11 +1250,24 @@ static void *db_guest_ptr(uint32_t phys, uint32_t len)
 
 
 /* Service one doorbell request if seq_req moved.  Big-endian mailbox (core#1 is BE ARM). */
+#ifdef BIGMIG_DE25
+static uint32_t share_doorbell_once(uint32_t last, const volatile uint8_t *win, uint32_t win_last)
+#else
 static uint32_t share_doorbell_once(uint32_t last)
+#endif
 {
+#ifdef BIGMIG_DE25
+	(void)win; (void)win_last;   /* the window's flag word and last served id (the abandoned-doorbell undo) */
+#endif
 	if (!s_dbox) return last;
+#ifdef BIGMIG_DE25
+	if (!s_de25_zc) return last;                   /* zero copy off = not even a look at the mailbox */
+#endif
 	uint32_t seq = SWAP_INT(s_dbox[1]);          /* seq_req */
 	if (seq == last) return last;
+#ifdef BIGMIG_DE25
+	__sync_synchronize();
+#endif
 
 	uint32_t command = SWAP_INT(s_dbox[3]);
 	uint32_t fp_key  = SWAP_INT(s_dbox[4]);
@@ -1096,8 +1275,63 @@ static uint32_t share_doorbell_once(uint32_t last)
 	uint32_t phys    = SWAP_INT(s_dbox[7]);
 	uint32_t status  = 6;                          /* ERROR-ish default */
 	uint32_t actual  = 0;
+#ifdef BIGMIG_DE25
+	/* one ring = one served request; a seq that moved by more than one means rings this side never saw */
+#endif
+#ifdef BIGMIG_DE25
+	if (s_trace && seq != last + 1u) share_trace("SEQSKIP last %08x seq %08x", last, seq);
+#endif
 
 	pthread_mutex_lock(&share_lock);
+#ifdef BIGMIG_DE25
+	/* a READ comes split at the A76's 64-byte lines (de25_sharedb.c): `head` bytes to the head scratch,
+	 * then the interior straight into guest Fast RAM at `phys`, then `tail` bytes to the tail scratch -- one
+	 * sequential read in three parts; the firmware copies the edges in with cached stores.  A WRITE has none. */
+	uint32_t head = SWAP_INT(s_dbox[11]);
+	uint32_t tail = SWAP_INT(s_dbox[12]);
+	uint32_t mid  = length - head - tail;
+	int split_ok  = head <= SHARE_DB_HEAD_MAX && tail <= SHARE_DB_TAIL_MAX && head + tail <= length &&
+	                (command == SHARE_DB_READ || (head | tail) == 0);
+	void *gp = !split_ok ? 0 : mid ? db_guest_ptr(phys, mid) : (void *)s_dbox;   /* an all-head READ: no interior */
+	auto it = open_file_handles.find(fp_key);
+	if (gp && it != open_file_handles.end())
+	{
+		DISKLED_ON;
+		const __off64_t off0 = it->second.offset;   /* where this request started, for share_db_abandoned() */
+		if (command == SHARE_DB_READ)
+		{
+			uint8_t *mbx = (uint8_t *)s_dbox;
+			uint32_t got = 0;
+			if (head) got = (uint32_t)FileReadAdv(&it->second, mbx + SHARE_DB_HEAD_OFF, (int)head);
+			if (got == head && mid)
+			{
+				got += (uint32_t)FileReadAdv(&it->second, gp, (int)mid);
+			}
+			if (got == head + mid && tail) got += (uint32_t)FileReadAdv(&it->second, mbx + SHARE_DB_TAIL_OFF, (int)tail);
+			actual = got;
+			share_trace("R db key %u len %u head %u tail %u phys %08x off-after %lld got %u seq %08x", fp_key, length,
+			            head, tail, phys, (long long)it->second.offset, got, seq);
+		}
+		else if (command == SHARE_DB_WRITE)
+		{
+			share_trace_write("db", fp_key, &it->second, (const volatile uint8_t *)gp, length, seq);
+			actual = (uint32_t)FileWriteAdv(&it->second, gp, (int)length);
+			if (s_trace && actual != length) share_trace("WFAIL db key %u ret %d", fp_key, (int)actual);
+		}
+		status = 0u;
+		if (s_undo && win && share_db_window_posted(win, win_last))
+		{
+			FileSeek(&it->second, off0, SEEK_SET);
+			share_trace("ABANDONED cmd %u key %u len %u: position back to %lld, status 6, seq %08x", command, fp_key,
+			            length, (long long)off0, seq);
+			printf("[share] doorbell %s of %u bytes completed after the guest gave up on it: position put back to "
+			       "%lld so its window replay lands once\n", command == SHARE_DB_WRITE ? "write" : "read", length,
+			       (long long)off0);
+			status = 6;
+			actual = 0;
+		}
+	}
+#else
 	void *gp = db_guest_ptr(phys, length);
 	auto it = open_file_handles.find(fp_key);
 	if (gp && it != open_file_handles.end())
@@ -1107,6 +1341,7 @@ static uint32_t share_doorbell_once(uint32_t last)
 		else if (command == SHARE_DB_WRITE) actual = (uint32_t)FileWriteAdv(&it->second, gp, (int)length);
 		status = 0;
 	}
+#endif
 	pthread_mutex_unlock(&share_lock);
 
 	s_dbox[8] = SWAP_INT(status);
@@ -1141,8 +1376,15 @@ static void *share_service_thread(void *)
 	}
 	while (!share_thread_quit)
 	{
+#ifdef BIGMIG_DE25
+#endif
+#ifdef BIGMIG_DE25
+		uint32_t dnow = share_doorbell_once(db_last, sh, last);
+#endif
 		uint32_t now = share_serve_once(sh, last);
+#ifndef BIGMIG_DE25
 		uint32_t dnow = share_doorbell_once(db_last);
+#endif
 		int did = 0;
 		if (now  != last)    { last = now;    did = 1; }
 		if (dnow != db_last) { db_last = dnow; did = 1; }
@@ -1171,10 +1413,14 @@ void bigmig_share_start()
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 
+#ifndef BIGMIG_DE25
 	cpu_set_t set;
 	CPU_ZERO(&set);
 	CPU_SET(0, &set);
 	pthread_attr_setaffinity_np(&attr, sizeof(set), &set);
+#else
+	bm25_attr_a55(&attr);
+#endif
 
 	struct sched_param sp;
 	memset(&sp, 0, sizeof(sp));
@@ -1215,3 +1461,60 @@ void bigmig_share_reset()
 	next_key = 1;
 	pthread_mutex_unlock(&share_lock);
 }
+#ifdef BIGMIG_DE25
+
+/* DE25: map the window with the loader's descriptor once, before the guest starts (the loader takes it
+ * back afterwards), then start the
+ * DE10's service thread unchanged.  Idempotent: a relaunch finds the window mapped and the thread up. */
+void bigmig_share_start_de25(int amp_fd)
+{
+	if (!s_de25_win)
+	{
+		void *m = mmap(NULL, SHMEM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, amp_fd, (off_t)SHMEM_ADDR);
+		if (m == MAP_FAILED)
+		{
+			printf("[share] DE25: cannot map the window at %08X (%s) -- no Share\n", SHMEM_ADDR, strerror(errno));
+			return;
+		}
+		s_de25_win = (uint8_t *)m;
+	}
+	/* the zero-copy setting (zc=), read at every launch; the fast RAM cards mapped once (they outlive the descriptor); the
+	 * firmware's announcement CLEARED before this launch's firmware runs -- it writes 'FW64' at its boot, so a
+	 * swap to an image without the doorbell can never inherit the last one's "yes". */
+	{
+		int zc = 0, tr = 0;
+		int undo = 1;                        /* the abandoned-doorbell undo */
+		FILE *lf = fopen(SHARE_LEVER_FILE, "r");
+		if (lf)
+		{
+			char line[64];
+			while (fgets(line, sizeof(line), lf))
+			{
+				if (!strncmp(line, "zc=", 3)) zc = atoi(line + 3) ? 1 : 0;
+				if (!strncmp(line, "trace=", 6)) tr = atoi(line + 6) ? 1 : 0;   /* the write trace */
+				if (!strncmp(line, "undo=", 5)) undo = atoi(line + 5) ? 1 : 0;   /* the undo, on by default */
+			}
+			fclose(lf);
+		}
+		s_undo = undo;
+		if (!undo) printf("[share] the abandoned-doorbell undo is OFF (undo=0)\n");
+		/* a release Main: the trace= line is read (so the file's other settings keep working) and reported, never obeyed */
+		if (tr)
+			printf("[share] trace=1 named in bigmig-share.txt, IGNORED: this is a SHIP Main (built without BIGMIG_SHARE_DIAG)\n");
+		if (!s_de25_z3)   /* always: the service thread takes its views once, at its start */
+		{
+			void *m3 = mmap(NULL, (uint32_t)BM25_FAST_Z3_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, amp_fd, (off_t)BM25_FAST_Z3_PA);
+			void *m3b = mmap(NULL, (uint32_t)BM25_FAST_Z3B_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, amp_fd, (off_t)BM25_FAST_Z3B_PA);
+			if (m3 != MAP_FAILED) s_de25_z3 = (uint8_t *)m3;
+			if (m3b != MAP_FAILED) s_de25_z3b = (uint8_t *)m3b;
+		}
+		if (s_de25_win) ((volatile uint32_t *)(s_de25_win + SHARE_DB_MBOX_OFF))[10] = 0;
+		__sync_synchronize();
+		s_de25_zc = zc && s_de25_z3;
+		printf("[share] DE25 zero-copy doorbell: %s%s\n", s_de25_zc ? "ON" : "off",
+		       zc && !s_de25_z3 ? " (zc=1, fast RAM NOT mapped)" : "");
+	}
+	bigmig_share_start();
+	bm25_doorbell_register(amp_fd, BM25_SPI_DB_SHARE, bm25_doorbell_wait_fd(&s_wake_share.rfd, 2000), "share");
+}
+#endif

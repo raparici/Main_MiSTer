@@ -36,7 +36,12 @@
 #include "lib/md5/md5.h"
 
 #define FB_SIZE  (1920*1080)
+#ifndef MISTER_DE25
 #define FB_ADDR  (0x20000000 + (32*1024*1024)) // 512mb + 32mb(Core's fb)
+#else
+#include "de25/include/bigmig_de25.h"
+#define FB_ADDR  ((uint32_t)BM25_MAINFB_PA) // DE25: Main's 32 MB framebuffer block, right below OWN (0x9E000000; 0x22000000 on the DE10)
+#endif
 
 /*
 --  [2:0] : 011=8bpp(palette) 100=16bpp 101=24bpp 110=32bpp
@@ -2274,7 +2279,9 @@ static void video_set_mode(vmode_custom_t *v, double Fpix)
 	}
 
 	printf("Send HDMI parameters:\n");
+#ifndef BIGMIG_DE25
 	if (is_bigmig()) bigmig_vsync_wait();   /* BigMig */
+#endif
 	spi_uio_cmd_cont(UIO_SET_VIDEO);
 	printf("video: ");
 	for (int i = 1; i <= 8; i++)
@@ -2291,10 +2298,17 @@ static void video_set_mode(vmode_custom_t *v, double Fpix)
 	printf("%chsync, %cvsync\n", !!v_cur.param.hpol ? '+' : '-', !!v_cur.param.vpol ? '+' : '-');
 
 	printf("PLL: ");
+#ifdef BIGMIG_DE25
+	const bool match_flag = Fpix && !is_menu() && (cfg.vsync_adjust == 2 || (cfg.vsync_adjust == 1 && is_bigmig()));
+#endif
 	for (int i = 9; i < 21; i++)
 	{
 		printf("0x%X, ", v_cur.item[i]);
+#ifdef BIGMIG_DE25
+		if (i & 1) spi_w(v_cur.item[i] | ((i == 9 && match_flag) ? 0x8000 : 0) | 0x4000);
+#else
 		if (i & 1) spi_w(v_cur.item[i] | ((i == 9 && Fpix && cfg.vsync_adjust == 2 && !is_menu()) ? 0x8000 : 0) | 0x4000);
+#endif
 		else
 		{
 			spi_w(v_cur.item[i]);
@@ -2715,7 +2729,9 @@ void video_init()
 
 	video_set_mode(&v_def, 0);
 
+#ifndef BIGMIG_DE25
 	hdmi_worker_start();
+#endif
 }
 
 void video_reinit()
@@ -3041,9 +3057,30 @@ static void show_video_info(const VideoInfo *vi, const vmode_custom_t *vm)
 	}
 }
 
+#ifdef BIGMIG_DE25
+static int de25_vscale_mode()
+{
+	if (cfg.vscale_mode >= 4 && is_bigmig())
+	{
+		static int said = -1;
+		if (said != cfg.vscale_mode)
+		{
+			said = cfg.vscale_mode;
+			printf("DE25: vscale_mode=%d: the BigMig core keeps a fixed 1920x1080 HDMI raster, so it runs as vscale_mode=1 "
+			       "(the integer scale inside 1920x1080)\n", cfg.vscale_mode);
+		}
+		return 1;
+	}
+	return cfg.vscale_mode;
+}
+#endif
 static void video_resolution_adjust(const VideoInfo *vi, vmode_custom_t *vm)
 {
+#ifdef BIGMIG_DE25
+	if (de25_vscale_mode() < 4) return;
+#else
 	if (cfg.vscale_mode < 4) return;
+#endif
 
 	int w = vm->param.pr ? vm->param.hact * 2 : vm->param.hact;
 	int h = vm->param.vact;
@@ -3085,7 +3122,11 @@ static void video_resolution_adjust(const VideoInfo *vi, vmode_custom_t *vm)
 	int disp_ar_width = (disp_h * w) / h;
 	int disp_w;
 
+#ifdef BIGMIG_DE25
+	if (de25_vscale_mode() == 5)
+#else
 	if (cfg.vscale_mode == 5)
+#endif
 	{
 		if (disp_ar_width < core_ar_width)
 		{
@@ -3112,7 +3153,12 @@ static void video_resolution_adjust(const VideoInfo *vi, vmode_custom_t *vm)
 
 static void video_scaling_adjust(const VideoInfo *vi, const vmode_custom_t *vm)
 {
+#ifdef BIGMIG_DE25
+	const int vscale_mode = de25_vscale_mode();   // DE25: 4 / 5 run as 1 on BigMig
+	if (vscale_mode >= 4)
+#else
 	if (cfg.vscale_mode >= 4)
+#endif
 	{
 		spi_uio_cmd16(UIO_SETHEIGHT, 0);
 		spi_uio_cmd16(UIO_SETWIDTH, 0);
@@ -3124,9 +3170,15 @@ static void video_scaling_adjust(const VideoInfo *vi, const vmode_custom_t *vm)
 	uint32_t scrh = vm->item[5];
 	if (scrh)
 	{
+#ifdef BIGMIG_DE25
+		if (vscale_mode && height)
+		{
+			uint32_t div = 1 << (vscale_mode - 1);
+#else
 		if (cfg.vscale_mode && height)
 		{
 			uint32_t div = 1 << (cfg.vscale_mode - 1);
+#endif
 			uint32_t mag = (scrh*div) / height;
 			scrh = (height * mag) / div;
 			printf("Set vertical scaling to : %d\n", scrh);
@@ -3149,7 +3201,11 @@ static void video_scaling_adjust(const VideoInfo *vi, const vmode_custom_t *vm)
 	uint32_t scrw = vm->item[1];
 	if (scrw)
 	{
+#ifdef BIGMIG_DE25
+		if (cfg.vscale_border && !(vscale_mode && height))
+#else
 		if (cfg.vscale_border && !(cfg.vscale_mode && height))
+#endif
 		{
 			uint32_t border = cfg.vscale_border * 2;
 			if ((border + 100) > scrw) border = scrw - 100;
@@ -3448,12 +3504,14 @@ void video_mode_adjust(bool force)
 		set_yc_mode();
 		spd_config_update();
 
+#ifndef BIGMIG_DE25
 		static int prev_fb_en = -1;
 		if (is_bigmig() && video_info.fb_en != prev_fb_en)
 		{
 			prev_fb_en = video_info.fb_en;
 			InfoQueued(bigmig_video_type_label(video_info.fb_en), 6000);
 		}
+#endif
 	}
 	rep_force = false;
 
@@ -3462,7 +3520,11 @@ void video_mode_adjust(bool force)
 	if(menu != menu_now && cfg.spd_quirk < 2) spd_config_update();
 	menu = menu_now;
 
+#ifndef BIGMIG_DE25
 	if ((vid_changed || (is_bigmig() && bigmig_vsync_pending())) && !is_menu())
+#else
+	if (vid_changed && !is_menu())
+#endif
 	{
 		if (cfg_has_video_sections())
 		{
@@ -3471,12 +3533,23 @@ void video_mode_adjust(bool force)
 			user_io_send_buttons(1);
 		}
 
+#ifndef BIGMIG_DE25
 		if ((cfg.vsync_adjust || cfg.vscale_mode >= 4) && is_bigmig() && bigmig_vsync_hold(&video_info)) rep_force = true;   /* BigMig */
 		else if ((cfg.vsync_adjust || cfg.vscale_mode >= 4))
+#else
+		if ((cfg.vsync_adjust || de25_vscale_mode() >= 4))
+#endif
 		{
 			const uint32_t vtime = video_info.vtime;
 
 			printf("\033[1;33madjust_video_mode(%u): vsync_adjust=%d vscale_mode=%d.\033[0m\n", vtime, cfg.vsync_adjust, cfg.vscale_mode);
+#ifdef BIGMIG_DE25
+			if (cfg.vsync_adjust && is_bigmig())
+				printf("DE25: vsync_adjust=%d: the BigMig core matches its HDMI raster to the core's own rate (%.4f Hz) "
+				       "with ONE constant mode at the fixed 148.5 MHz pixel clock%s; the pixel clock computed below is not used "
+				       "(the core keeps 1920x1080)\n", cfg.vsync_adjust, vtime ? 100000000.0 / vtime : 0.0,
+				       cfg.vsync_adjust == 2 ? " -- vsync_adjust=2 runs as 1 (no low-lag mode on the DE25)" : "");
+#endif
 
 			vmode_custom_t new_mode;
 			bool adjust = video_mode_select(vtime, &new_mode);
@@ -3509,7 +3582,9 @@ void video_mode_adjust(bool force)
 				}
 			}
 
+#ifndef BIGMIG_DE25
 			if (!is_bigmig() || bigmig_vsync_should_set(v->item, Fpix))   /* BigMig */
+#endif
 			{
 			video_set_mode(v, Fpix);
 			user_io_send_buttons(1);
@@ -3596,9 +3671,17 @@ void video_fb_enable(int enable, int n)
 				spi_w(fb_width);          // frame width
 				spi_w(fb_height);         // frame height
 				spi_w(xoff);                 // scaled left
+#ifndef MISTER_DE25
 				spi_w(xoff + v_cur.item[1] - 1); // scaled right
 				spi_w(yoff);                 // scaled top
 				spi_w(yoff + v_cur.item[5] - 1); // scaled bottom
+#else
+				// DE25: every DE25 core's HDMI raster is a fixed 1920x1080, whatever video_mode says, so the
+				// Linux framebuffer fills that raster, not the mode Main computed.
+				spi_w(xoff + 1920 - 1);      // scaled right
+				spi_w(yoff);                 // scaled top
+				spi_w(yoff + 1080 - 1);      // scaled bottom
+#endif
 				spi_w(fb_width * 4);      // stride
 
 				//printf("Linux frame buffer: %dx%d, stride = %d bytes\n", fb_width, fb_height, fb_width * 4);
@@ -4054,6 +4137,22 @@ void video_menu_bg(int n, int idle)
 		if (!curtain)
 		{
 			curtain = imlib_create_image(fb_width, fb_height);
+#ifdef MISTER_DE25
+			/* DE25 (Ruben Aparicio @raparici): Imlib2 is a no-op shim here, so no image is ever made;
+			   writing the curtain's pixels through a NULL data pointer would crash the menu core. */
+			if (curtain)
+			{
+				imlib_context_set_image(curtain);
+				imlib_image_set_has_alpha(1);
+
+				uint32_t *data = imlib_image_get_data();
+				int sz = fb_width * fb_height;
+				for (int i = 0; i < sz; i++)
+				{
+					*data++ = 0x63000000;
+				}
+			}
+#else
 			imlib_context_set_image(curtain);
 			imlib_image_set_has_alpha(1);
 
@@ -4063,6 +4162,7 @@ void video_menu_bg(int n, int idle)
 			{
 				*data++ = 0x63000000;
 			}
+#endif
 		}
 
 		draw_black();

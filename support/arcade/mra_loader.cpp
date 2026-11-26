@@ -341,7 +341,12 @@ static void rom_finish(int send, uint32_t address, int index)
 
 			if (address)
 			{
+#ifndef MISTER_DE25
 				shmem_put(fpga_mem(address), len, data);
+#else
+				/* DE25 (Ruben Aparicio @raparici): fpga_mem() is the lightweight bridge here, not DDR */
+				printf("DE25: direct-DDR ROM upload to 0x%X is not supported on this board -- ROM #%d was NOT delivered\n", address, index);
+#endif
 			}
 			else
 			{

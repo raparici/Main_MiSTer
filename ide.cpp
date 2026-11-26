@@ -57,6 +57,7 @@ void ide_reg_set(ide_config *ide, uint16_t reg, uint16_t value)
 	DisableIO();
 }
 
+#ifndef MISTER_DE25
 void ide_sendbuf(ide_config *ide, uint16_t reg, uint32_t length, uint16_t *data)
 {
 	EnableIO();
@@ -76,11 +77,48 @@ void ide_recvbuf(ide_config *ide, uint16_t reg, uint32_t length, uint16_t *data)
 	fpga_spi_fast_block_read(data, length);
 	DisableIO();
 }
+#else
+/* DE25 (Ruben Aparicio @raparici): the same words on the wire as upstream -- command, address low, address
+   high (0), the data -- but every one of them acknowledged (fpga_spi): the DE25 gateware has no write handshake
+   for the unacknowledged block functions. */
+void ide_sendbuf(ide_config *ide, uint16_t reg, uint32_t length, uint16_t *data)
+{
+	EnableIO();
+	spi_w(UIO_DMA_WRITE);
+	spi_w(ide->base + reg);
+	spi_w(0);
+	spi_write((const uint8_t *)data, length * 2, 1);
+	DisableIO();
+}
+
+void ide_recvbuf(ide_config *ide, uint16_t reg, uint32_t length, uint16_t *data)
+{
+	EnableIO();
+	spi_w(UIO_DMA_READ);
+	spi_w(ide->base + reg);
+	spi_w(0);
+	spi_read((uint8_t *)data, length * 2, 1);
+	DisableIO();
+}
+#endif
 
 const uint32_t ide_io_max_size = 32;
 uint8_t ide_buf[ide_io_max_size * 512];
 
 ide_config ide_inst[2] = {};
+#ifdef MISTER_DE25
+/* DE25: both ports always have their base and bit offset, so a port with no image never talks to
+   address 0. Set at static initialisation and again at ide_reset(), ide_io() and ide_img_set(). */
+static void ide_set_ports()
+{
+	ide_inst[0].base = IDE0_BASE;
+	ide_inst[0].bitoff = 0;
+	ide_inst[1].base = IDE1_BASE;
+	ide_inst[1].bitoff = 3;
+}
+
+static struct ide_ports_init { ide_ports_init() { ide_set_ports(); } } ide_ports_init_once;
+#endif
 
 uint16_t ide_check()
 {
@@ -428,6 +466,9 @@ void ide_img_set(uint32_t drvnum, fileTYPE *f, int cd, int sectors, int heads, i
 	drive_t *drive = &ide_inst[port].drive[drv];
 
 	ide_inst[port].base = port ? IDE1_BASE : IDE0_BASE;
+#ifdef MISTER_DE25
+	ide_set_ports();   // the other port too
+#endif
 	ide_inst[port].drive[drv].drvnum = drvnum;
 
 	if (drive->f && (f != drive->f) && drive->f->opened())
@@ -771,7 +812,18 @@ inline int readhdd(drive_t *drive, uint32_t lba, int cnt)
 	}
 	else
 	{
+#ifndef MISTER_DE25
 		return FileReadAdv(drive->f, ide_buf, cnt * 512, -1);
+#else
+		/* DE25: a read that returns fewer bytes than asked is not served as a good one with a stale tail */
+		int res = FileReadAdv(drive->f, ide_buf, cnt * 512, -1);
+		if (res > 0 && res < cnt * 512)
+		{
+			printf("IDE: short read at LBA %u (%d of %d bytes) from %s -- served as a failed read\n", lba, res, cnt * 512, drive->f->name);
+			return 0;
+		}
+		return res;
+#endif
 	}
 }
 
@@ -990,6 +1042,9 @@ static int handle_hdd(ide_config *ide)
 
 void ide_io(int num, int req)
 {
+#ifdef MISTER_DE25
+	ide_set_ports();
+#endif
 	ide_config *ide = &ide_inst[num];
 
 	//printf("req: %d, disk: %d\n", req, num);
@@ -1090,6 +1145,9 @@ int ide_is_placeholder(int num)
 
 void ide_reset(uint8_t hotswap[4])
 {
+#ifdef MISTER_DE25
+	ide_set_ports();
+#endif
 	ide_inst[0].drive[0].placeholder = 0;
 	ide_inst[0].drive[1].placeholder = 0;
 	ide_inst[1].drive[0].placeholder = 0;

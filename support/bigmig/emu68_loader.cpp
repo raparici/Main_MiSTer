@@ -698,6 +698,7 @@ int emu68_live_apply(void)
 	return acked;
 }
 
+#ifndef BIGMIG_DE25     /* the DE10's park (the DE25 builds de25/emu68_loader_de25.cpp, not this file) */
 #define HQ_SPAN  (EMU68_HOSTQ_TIMEOUTS_PA + 4u - EMU68_HOSTQ_REQ_PA)
 #define HQ_AT(w, pa) ((volatile uint32_t *)((w) + ((pa) - EMU68_HOSTQ_REQ_PA)))
 static uint16_t g_hostq_gen = 0;        /* the generation of the last park request */
@@ -812,6 +813,7 @@ void emu68_core1_release(void)
 }
 #undef HQ_AT
 #undef HQ_SPAN
+#endif /* !BIGMIG_DE25 */
 
 int emu68_live_readback(uint32_t *feat, uint32_t *flags, uint32_t *lcnt)
 {

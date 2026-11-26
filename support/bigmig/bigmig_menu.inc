@@ -9,16 +9,37 @@
 /* BigMig: the OSD pages, included into menu.cpp's HandleUI(). */
 
 	case MENU_BIGMIG_MAIN1:
+#ifdef BIGMIG_DE25
+#else
+#endif
+#ifdef BIGMIG_DE25
+		menumask = 0x7DBC0;
+#else
 		menumask = 0x7EFC0;
+#endif
 		{
 			static char coretitle[32];
+#ifdef BIGMIG_DE25
+			int mc = emu68_de25_host_temp_mc();
+			if (mc < 0) mc = 0;
+			snprintf(coretitle, sizeof(coretitle), "%s (%s) %d.%dC", user_io_get_core_name(),
+			         bigmig_video_mode_tag(de25_scaler_fb_active() && !video_fb_state()),
+			         mc / 1000, (mc % 1000) / 100);
+#else
 			snprintf(coretitle, sizeof(coretitle), "%s (%s)", user_io_get_core_name(),
 			         bigmig_video_mode_tag(current_video_info.fb_en && !video_fb_state()));
+#endif
 			OsdSetTitle(coretitle, OSD_ARROW_RIGHT | OSD_ARROW_LEFT);
 		}
+#ifdef BIGMIG_DE25
+#endif
 		if (menusub == 9)
 		{
+#ifdef BIGMIG_DE25
+			helptexts[HELPTEXT_BIGMIG_EMU68] = bigmig_helptext_3dx2;
+#else
 			helptexts[HELPTEXT_BIGMIG_EMU68] = bigmig_helptext_3dgpu;
+#endif
 			helptext_idx = HELPTEXT_BIGMIG_EMU68;
 		}
 		else
@@ -88,6 +109,12 @@
 			MenuWrite(m++, s, menusub == 6, 0);
 
 			MenuWrite(m++, " Drives                    \x16", menusub == 7, 0);
+#ifdef BIGMIG_DE25
+			MenuWrite(m++, " " BIGMIG_EMU68_NAME "                  \x16", menusub == 8, 0);
+			MenuWrite(m++, " 3Dx2 GPU                  \x16", menusub == 9, 0);
+			MenuWrite(m++, " System                    \x16", menusub == 11, 0);
+			MenuWrite(m++, " Audio & Video             \x16", menusub == 12, 0);
+#else
 			MenuWrite(m++, " Emu68-A9                  \x16", menusub == 8, 0);
 			strcpy(s, " 3D GPU Wait: ");
 			{
@@ -98,18 +125,31 @@
 			MenuWrite(m++, s, menusub == 9, 0);
 			MenuWrite(m++, " System                    \x16", menusub == 10, 0);
 			MenuWrite(m++, " Audio & Video             \x16", menusub == 11, 0);
+#endif
 			if (spi_uio_cmd16(UIO_GET_OSDMASK, 0) & 1)
 			{
+#ifdef BIGMIG_DE25
+				menumask |= 0x2000;
+				MenuWrite(m++, " MT32-pi                   \x16", menusub == 13);
+#else
 				menumask |= 0x1000;
 				MenuWrite(m++, " MT32-pi                   \x16", menusub == 12);
+#endif
 			}
 
+#ifndef BIGMIG_DE25
 			MenuWrite(m++);
 			menumask &= ~0x2000u;
+#endif
+#ifdef BIGMIG_DE25
+#endif
 			MenuWrite(m++, " Load configuration        \x16", menusub == 14, 0);
 			MenuWrite(m++, " Save configuration        \x16", menusub == 15, 0);
 			MenuWrite(m++, " Check Updates             \x16", menusub == 16, 0);
 
+#ifdef BIGMIG_DE25
+#else
+#endif
 			while (m < 14) MenuWrite(m++);
 			MenuWrite(m++, " Reset", menusub == 17, 0);
 			MenuWrite(m, STD_EXIT, menusub == 18, 0);
@@ -166,7 +206,15 @@
 					fs_MenuSelect = MENU_BIGMIG_ADFFILE_SELECTED;
 					fs_MenuCancel = MENU_BIGMIG_MAIN1;
 					strcpy(fs_pFileExt, "ADF");
+#ifdef BIGMIG_DE25
+					/* DE25: SelectFile with five arguments, so recent_idx keeps its default (-1); the DE10
+					   passes 0 as the sixth, the recent-file index of upstream's Release 20260912. */
+#endif
+#ifdef BIGMIG_DE25
+					if (select) SelectFile(Selected_F[menusub], "ADF", fs_Options, fs_MenuSelect, fs_MenuCancel);
+#else
 					if (select) SelectFile(Selected_F[menusub], "ADF", fs_Options, fs_MenuSelect, fs_MenuCancel, 0);
+#endif
 					else if (recent_init(0)) menustate = MENU_RECENT1;
 				}
 			}
@@ -175,6 +223,7 @@
 				bigmig_config.autofire ^= 0x8;
 				menustate = MENU_BIGMIG_CHIPSET1;
 				bigmig_ConfigAutofire(bigmig_config.autofire, 0x8);
+#ifndef BIGMIG_DE25
 				menustate = MENU_BIGMIG_MAIN1;
 			}
 			else if (menusub == 9)
@@ -185,8 +234,11 @@
 					int ack = emu68_live_apply();
 					bigmig_live_note(MENU_BIGMIG_MAIN1, "3D GPU Wait", ack);
 				}
+#endif
 				menustate = MENU_BIGMIG_MAIN1;
 			}
+#ifdef BIGMIG_DE25
+#endif
 			else if (select)
 			{
 				if (menusub == 7)                     /* CD & HDD / Drives */
@@ -199,21 +251,44 @@
 					menustate = MENU_BIGMIG_EMU68A9_1;
 					menusub = 0;
 				}
+#ifdef BIGMIG_DE25
+#else
+#endif
+#ifdef BIGMIG_DE25
+				else if (menusub == 9)                /* 3Dx2 GPU (BigMig-DE25 3dx2; " 3D GPU Wait" until then) */
+				{
+					menustate = MENU_BIGMIG_3DX2_1;
+					menusub = 0;
+				}
+				else if (menusub == 11)
+#else
 				else if (menusub == 10)
+#endif
 				{
 					menustate = MENU_BIGMIG_CHIPSET1;
 					menusub = 0;
 				}
+#ifdef BIGMIG_DE25
+				else if (menusub == 12)
+#else
 				else if (menusub == 11)
+#endif
 				{
 					menustate = MENU_BIGMIG_VIDEO1;
 					menusub = 0;
 				}
+#ifdef BIGMIG_DE25
+				else if (menusub == 13)
+#else
 				else if (menusub == 12)
+#endif
 				{
 					menusub = 0;
 					menustate = MENU_BIGMIG_MT32PI_1;
 				}
+#ifdef BIGMIG_DE25
+#else
+#endif
 				else if (menusub == 14)
 				{
 					menusub = 0;
@@ -422,7 +497,11 @@
 					bigmig_config.hardfile[3].cfg)) ? "/HD" : "",
 				bigmig_memory_chip_msg[bigmig_config.memory & 0x03],
 				(bigmig_config.cpu & BIGMIG_CPU_EMU68) ? "+" : (fastcfg ? "+" : ""),
+#ifdef BIGMIG_DE25
+				(bigmig_config.cpu & BIGMIG_CPU_EMU68) ? BIGMIG_FAST_TOTAL_MSG
+#else
 				(bigmig_config.cpu & BIGMIG_CPU_EMU68) ? "264M"
+#endif
 				                                       : (fastcfg ? bigmig_memory_fast_msg[fastcfg] : ""),
 				(bigmig_config.cpu & BIGMIG_CPU_EMU68) ? "" : (((bigmig_config.memory >> 2) & 0x03) ? "+" : ""),
 				(bigmig_config.cpu & BIGMIG_CPU_EMU68) ? "" : (((bigmig_config.memory >> 2) & 0x03) ? bigmig_memory_slow_msg[(bigmig_config.memory >> 2) & 0x03] : ""),
@@ -451,15 +530,27 @@
 	case MENU_BIGMIG_EMU68A9_1:
 		helptext_idx = HELPTEXT_BIGMIG_EMU68;
 		helptexts[HELPTEXT_BIGMIG_EMU68] = bigmig_helptext_emu68;
+#ifdef BIGMIG_DE25
+		menumask = 0x2FF;
+#else
 		menumask = 0x5FF;
+#endif
+#ifdef BIGMIG_DE25
+		OsdSetTitle(BIGMIG_EMU68_NAME);
+#else
 		OsdSetTitle("Emu68-A9");
+#endif
 		parentstate = menustate;
 
 		m = 0;
 		OsdWrite(m++, "", 0, 0);
 		strcpy(s, " Mode      : ");
 		strcat(s, config_emu68_mode_msg[emu68_mode_idx(bigmig_config.cpu_model)]);
+#ifndef BIGMIG_DE25
 		if (emu68_mode_idx(bigmig_config.cpu_model) == 1) strcat(s, " (Default)");
+#endif
+#ifdef BIGMIG_DE25
+#endif
 		OsdWrite(m++, s, menusub == 0, 0);
 		snprintf(s, sizeof(s), " JIT Settings %-13.13s\x16", bigmig_jit_preset_short(bigmig_jit_preset_idx()));
 		OsdWrite(m++, s, menusub == 1, 0);
@@ -478,11 +569,16 @@
 		strcat(s, bigmig_host_speed_label(bigmig_host_speed_idx()));
 		OsdWrite(m++, s, menusub == 5, 0);
 		strcpy(s, " Chip Speed: ");
+#ifdef BIGMIG_DE25
+		strcat(s, bigmig_config.chip_compat ? "Compat" : "Fast (mirror)");
+#else
 		strcat(s, bigmig_config.chip_compat ? "Compat (68000)" : "Fast (AGA)");
+#endif
 		OsdWrite(m++, s, menusub == 6, 0);
 		strcpy(s, " Chip Cache: ");
 		strcat(s, bigmig_config.dcache_off ? "OFF" : "ON");
 		OsdWrite(m++, s, menusub == 7, 0);
+#ifndef BIGMIG_DE25
 		strcpy(s, " MMU       : ");
 		{
 			char gmv[16];
@@ -490,16 +586,29 @@
 			strcat(s, gmv);
 		}
 		OsdWrite(m++, s, menusub == 8, 0);
+#endif
 
+#ifdef BIGMIG_DE25
+#else
+#endif
 		OsdWrite(m++, "", 0, 0);
 		if (emu68_reset_pending())
 		{
+#ifdef BIGMIG_DE25
+			menumask |= 0x100u;
+			OsdWrite(m++, " Reset (apply changes)", menusub == 8, 0);
+		}
+
+		for (int i = m; i < OsdGetSize() - 1; i++) OsdWrite(i, "", 0, 0);
+		OsdWrite(OsdGetSize() - 1, STD_BACK, menusub == 9, 0);
+#else
 			menumask |= 0x200u;
 			OsdWrite(m++, " Reset (apply changes)", menusub == 9, 0);
 		}
 
 		for (int i = m; i < OsdGetSize() - 1; i++) OsdWrite(i, "", 0, 0);
 		OsdWrite(OsdGetSize() - 1, STD_BACK, menusub == 10, 0);
+#endif
 		bigmig_page_note_draw(MENU_BIGMIG_EMU68A9_1);
 
 		menustate = MENU_BIGMIG_EMU68A9_2;
@@ -512,6 +621,9 @@
 		{
 			if (menusub == 0)
 			{
+#ifdef BIGMIG_DE25
+				Info("68040: the DE25's only mode", 2500);
+#else
 				bigmig_config.cpu_model = (unsigned char)
 				        ((emu68_mode_idx(bigmig_config.cpu_model) + 1) % EMU68_MODE_COUNT);
 					bigmig_feats_publish();
@@ -521,6 +633,7 @@
 					         config_emu68_mode_msg[emu68_mode_idx(bigmig_config.cpu_model)]);
 					Info(mode_msg, 2500);
 				}
+#endif
 				menustate = MENU_BIGMIG_EMU68A9_1;
 			}
 			else if (menusub == 1)
@@ -569,28 +682,61 @@
 				int i = (bigmig_host_speed_idx() + 1) % n;
 				int r = bigmig_host_speed_set(i);
 				if (r == BIGMIG_HS_DEFERRED) emu68_reset_arm();
+#ifdef BIGMIG_DE25
+				bigmig_page_note(MENU_BIGMIG_EMU68A9_1,
+				                 r == BIGMIG_HS_DEFERRED  ? "Host Speed: after Reset" :
+				                 r == BIGMIG_HS_NO_DRIVER ? "Host Speed: no SiP call" : "Host Speed: applied",
+				                 r == BIGMIG_HS_APPLIED ? 2500 : 4000);
+#else
 				bigmig_page_note(MENU_BIGMIG_EMU68A9_1,
 				                 r == BIGMIG_HS_DEFERRED  ? "Host Speed: after Reset" :
 				                 r == BIGMIG_HS_NO_DRIVER ? "Host Speed: no cpufreq" : "Host Speed: applied",
 				                 r == BIGMIG_HS_APPLIED ? 2500 : 4000);
+#endif
 				menustate = MENU_BIGMIG_EMU68A9_1;
 			}
 			else if (menusub == 6)
 			{
+#ifdef BIGMIG_DE25
+				bigmig_config.chip_compat = !bigmig_config.chip_compat;
+				bigmig_feats_publish();
+				bigmig_page_note(MENU_BIGMIG_EMU68A9_1, bigmig_config.chip_compat ? "Compat: after Reset"
+				                                                                  : "Fast (mirror): after Reset", 2500);
+#else
 				bigmig_config.chip_compat = !bigmig_config.chip_compat;
 					bigmig_feats_publish();
 				Info(bigmig_config.chip_compat ? "Chip Speed: Compat (68000) after Reset"
 				                                : "Chip Speed: Fast (AGA) after Reset", 2500);
+#endif
 				menustate = MENU_BIGMIG_EMU68A9_1;
 			}
 			else if (menusub == 7)
 			{
 				bigmig_config.dcache_off = !bigmig_config.dcache_off;
 				bigmig_ConfigCPU(bigmig_config.cpu);
+#ifdef BIGMIG_DE25
+				if (!bigmig_config.chip_compat)
+					bigmig_page_note(MENU_BIGMIG_EMU68A9_1, bigmig_config.dcache_off ? "Chip Cache OFF (no effect)"
+					                                                                 : "Chip Cache ON (no effect)", 2500);
+				else
+#endif
 				bigmig_page_note(MENU_BIGMIG_EMU68A9_1, bigmig_config.dcache_off ? "Chip Cache OFF (uncached)"
 				                                                                 : "Chip Cache ON (cached)", 2500);
 				menustate = MENU_BIGMIG_EMU68A9_1;
 			}
+#ifdef BIGMIG_DE25
+			else if (menusub == 8 && emu68_reset_pending())
+			{
+				menustate = MENU_NONE1;
+				OsdDisable();
+				bigmig_reset();
+			}
+			else if (menusub == 9)
+			{
+				menustate = MENU_BIGMIG_MAIN1;
+				menusub = 8;
+			}
+#else
 			else if (menusub == 8)
 			{
 				bigmig_config.guest_mmu = bigmig_config.guest_mmu ? 0u : 1u;
@@ -613,6 +759,7 @@
 				menustate = MENU_BIGMIG_MAIN1;
 				menusub = 8;
 			}
+#endif
 		}
 		if (menu) menustate = MENU_NONE1;
 		else if (back || left) { menustate = MENU_BIGMIG_MAIN1; menusub = 8; }
@@ -658,6 +805,22 @@
 			strcat(s, config_guest_req_msg[bigmig_guest_req_accept(bigmig_config.cacr_policy)]);
 		OsdWrite(m++, s, menusub == 1, 0);
 		strcpy(s, " JIT Cache: ");
+#ifdef BIGMIG_DE25
+		{
+			int g = 0;
+			const int c = emu68_de25_jit_cache_live(&g);
+			const unsigned char cfg = bigmig_jitcache_canon(bigmig_config.jit_cache_off);
+			if (c < 0)
+				strcat(s, (lv.valid && lv.eff_cache == 2) ? "Verify (Guest)" : "n/a (DE25)");
+			else if (g || (unsigned char)c != cfg)
+			{
+				strcat(s, jm_short[c < BIGMIG_JITCACHE_CODE_COUNT ? c : 0]);
+				strcat(s, " (Guest)");
+			}
+			else
+				strcat(s, config_jit_mode_msg[cfg]);
+		}
+#else
 		if (lv.valid && lv.eff_cache != bigmig_jitcache_canon(bigmig_config.jit_cache_off))
 		{
 			strcat(s, jm_short[lv.eff_cache < BIGMIG_JITCACHE_CODE_COUNT ? lv.eff_cache : 0]);
@@ -665,6 +828,7 @@
 		}
 		else
 			strcat(s, config_jit_mode_msg[bigmig_jitcache_canon(bigmig_config.jit_cache_off)]);
+#endif
 		OsdWrite(m++, s, menusub == 2, 0);
 		strcpy(s, " JIT Depth: ");
 		if (lv.valid && (lv.flags & EMU68_LIVE_RB_TEMP_DEPTH))
@@ -688,6 +852,10 @@
 			unsigned pi = (bigmig_config.jit_depth >> 4) & 0x0Fu;
 			if (pi >= IPL_POLL_COUNT) pi = 0;
 			strcpy(s, " JIT Poll : ");
+#ifdef BIGMIG_DE25
+			(void)pi;
+			strcat(s, "1 (DE25 fixed)");   /* every unit boundary: the DE10's "1 (slowest)", the shortest latency */
+#else
 			if (lv.valid && lv.set.poll_idx != pi)
 			{
 				snprintf(lvb, sizeof(lvb), "%u (Guest)",
@@ -700,6 +868,7 @@
 			if (config_ipl_poll_val[pi] == 32) strcat(s, " (Default)");
 			else if (config_ipl_poll_val[pi] == 1) strcat(s, " (slowest)");
 			}
+#endif
 			OsdWrite(m++, s, menusub == 4, 0);
 		}
 		strcpy(s, " Slow Chip: ");
@@ -731,12 +900,26 @@
 			                          : bigmig_config.ccr_scan_idx]);
 		OsdWrite(m++, s, menusub == 7, 0);
 		strcpy(s, " Blt Pace : ");
+#ifdef BIGMIG_DE25
+		if (!emu68_de25_jit_caps()) strcat(s, "n/a (DE25)");
+		else strcat(s, config_blt_pace_msg[bigmig_blt_pace_canon(bigmig_config.blt_pace)]);
+#else
 		strcat(s, config_blt_pace_msg[bigmig_blt_pace_canon(bigmig_config.blt_pace)]);
+#endif
 		OsdWrite(m++, s, menusub == 8, 0);
 		strcpy(s, " InnerLoop: ");
+#ifdef BIGMIG_DE25
+		if (!emu68_de25_jit_caps()) strcat(s, "n/a (DE25)");
+		else strcat(s, bigmig_config.inloop_off == 1u ? "OFF" : "ON (Default)");
+#else
 		strcat(s, bigmig_config.inloop_off == 1u ? "OFF" : "ON (Default)");
+#endif
 		OsdWrite(m++, s, menusub == 9, 0);
 		strcpy(s, " LCNT     : ");
+#ifdef BIGMIG_DE25
+		if (!emu68_de25_jit_live()) strcat(s, "n/a (DE25)");
+		else
+#endif
 		{
 			const unsigned ce = bigmig_lcnt_eff(bigmig_config.lcnt);
 			unsigned k = 0;
@@ -778,6 +961,20 @@
 		if (bigmig_page_note_due(MENU_BIGMIG_JIT1)) menustate = MENU_BIGMIG_JIT1;
 		if (select || minus || plus)
 		{
+#ifdef BIGMIG_DE25
+			const int bm25_caps = emu68_de25_jit_caps();
+			const char *bm25_na = (menusub == 2 && !bm25_caps) ? "JIT Cache: fixed on DE25" :
+			                      menusub == 4 ? "JIT Poll: fixed at 1 on DE25" :
+			                      (menusub == 8 && !bm25_caps) ? "Blt Pace: fixed on DE25" :
+			                      (menusub == 9 && !bm25_caps) ? "InnerLoop: fixed on DE25" :
+			                      (menusub == 10 && !emu68_de25_jit_live()) ? "LCNT: fixed on DE25" : NULL;
+			if (bm25_na)
+			{
+				bigmig_page_note(MENU_BIGMIG_JIT1, bm25_na, 2500);
+				menustate = MENU_BIGMIG_JIT1;
+			}
+			else
+#endif
 			if (menusub == 0)
 			{
 				{
@@ -798,10 +995,14 @@
 			{
 				bigmig_config.cacr_policy = bigmig_guest_req_store(!bigmig_guest_req_accept(bigmig_config.cacr_policy));
 				bigmig_feats_publish();
+#ifdef BIGMIG_DE25
+				bigmig_page_note(MENU_BIGMIG_JIT1, "Guest Req: after Reset", 2500);
+#else
 				{
 					int ack = emu68_live_apply();
 					bigmig_live_note(MENU_BIGMIG_JIT1, "Guest Req", ack);
 				}
+#endif
 				menustate = MENU_BIGMIG_JIT1;
 			}
 			else if (menusub == 3)
@@ -845,6 +1046,12 @@
 				i = (unsigned)((i + 1) % n_order);
 				bigmig_config.jit_cache_off = order[i];
 				emu68_set_jit_mode(bigmig_jitcache_fw_mode(bigmig_config.jit_cache_off));
+#ifdef BIGMIG_DE25
+				{
+					int ack = emu68_live_apply();
+					bigmig_live_note(MENU_BIGMIG_JIT1, "JIT Cache", ack);
+				}
+#endif
 				menustate = MENU_BIGMIG_JIT1;
 			}
 			else if (menusub == 5)
@@ -930,6 +1137,71 @@
 		else if (back || left) { menustate = MENU_BIGMIG_EMU68A9_1; menusub = 1; }
 		break;
 
+#ifdef BIGMIG_DE25
+	case MENU_BIGMIG_3DX2_1:
+		helptext_idx = HELPTEXT_BIGMIG_EMU68;
+		helptexts[HELPTEXT_BIGMIG_EMU68] = menusub == 0 ? bigmig_helptext_3dgpu
+		                                 : menusub == 1 ? bigmig_helptext_3dvsync : bigmig_helptext_3dx2;
+		menumask = 0x07;    /* 3D GPU Wait (0), 3D VSync (1), Back (2) */
+		OsdSetTitle("3Dx2 GPU");
+		parentstate = menustate;
+		m = 0;
+		OsdWrite(m++, "", 0, 0);
+		strcpy(s, " 3D GPU Wait: ");
+		{
+			char a3v[16];
+			bigmig_a3d_wait_value(a3v, sizeof(a3v));
+			strcat(s, a3v);
+		}
+		OsdWrite(m++, s, menusub == 0, 0);
+		strcpy(s, " 3D VSync: ");
+		{
+			char vsv[16];
+			bigmig_a3d_vsync_value(vsv, sizeof(vsv));
+			strcat(s, vsv);
+		}
+		OsdWrite(m++, s, menusub == 1, 0);
+
+		for (int i = m; i < OsdGetSize() - 1; i++) OsdWrite(i, "", 0, 0);
+		OsdWrite(OsdGetSize() - 1, STD_BACK, menusub == 2, 0);
+		bigmig_page_note_draw(MENU_BIGMIG_3DX2_1);
+
+		menustate = MENU_BIGMIG_3DX2_2;
+		break;
+
+	case MENU_BIGMIG_3DX2_2:
+		saved_menustate = MENU_BIGMIG_3DX2_1;
+		if (bigmig_page_note_due(MENU_BIGMIG_3DX2_1)) menustate = MENU_BIGMIG_3DX2_1;
+		if (select || minus || plus)
+		{
+			if (menusub == 0)
+			{
+				bigmig_config.a3d_wait_exact = bigmig_config.a3d_wait_exact ? 0u : 1u;
+				bigmig_feats_publish();
+				{
+					int ack = emu68_live_apply();
+					bigmig_live_note(MENU_BIGMIG_3DX2_1, "3D GPU Wait", ack);
+				}
+				menustate = MENU_BIGMIG_3DX2_1;
+			}
+			else if (menusub == 1)
+			{
+				bigmig_config.a3d_flip_vsync = bigmig_config.a3d_flip_vsync ? 0u : 1u;
+				bigmig_feats_publish();
+				bigmig_page_note(MENU_BIGMIG_3DX2_1, bigmig_config.a3d_flip_vsync ? "3D VSync: On after Reset"
+				                                                                  : "3D VSync: Off after Reset", BIGMIG_NOTE_MS);
+				menustate = MENU_BIGMIG_3DX2_1;
+			}
+			else if (menusub == 2 && select)
+			{
+				menustate = MENU_BIGMIG_MAIN1;
+				menusub = 9;   /* the 3Dx2 GPU row */
+			}
+		}
+		if (menu) menustate = MENU_NONE1;
+		else if (back || left) { menustate = MENU_BIGMIG_MAIN1; menusub = 9; }   /* BigMig-DE25 3dx2: the 3Dx2 GPU row */
+		break;
+#endif
 	case MENU_BIGMIG_CHIPSET1:
 		helptext_idx = HELPTEXT_BIGMIG_SYSTEM;
 		menumask = 0x7FF;
@@ -948,7 +1220,14 @@
 		strcpy(s, " FastRAM  : ");
 		if (bigmig_config.cpu & BIGMIG_CPU_EMU68)
 		{
+#ifdef BIGMIG_DE25
+#else
+#endif
+#ifdef BIGMIG_DE25
+			strcat(s, BIGMIG_FAST_TOTAL_MSG);
+#else
 			strcat(s, "264M");
+#endif
 			OsdWrite(m++, s, menusub == 2, 0);
 		}
 		else
@@ -960,7 +1239,11 @@
 		OsdWrite(m++, "", 0, 0);
 		OsdWrite(m++, " Zorro Boards", 0, 0);
 		strcpy(s, " ZZ9000 RTG    : ");
+#ifdef BIGMIG_DE25
+		strcat(s, "ON (fixed)");
+#else
 		strcat(s, bigmig_config.rtg_off ? "OFF" : "ON");
+#endif
 		OsdWrite(m++, s, menusub == 3, 0);
 		strcpy(s, " ZZ9000 Network: ");
 		strcat(s, bigmig_config.rtg_off ? "- needs RTG"          /* 11 chars: the row is 29 wide */
@@ -1081,7 +1364,12 @@
 			{
 				bigmig_config.dtree_on = bigmig_config.dtree_on ? 0u : 1u;
 				bigmig_feats_publish();
+#ifdef BIGMIG_DE25
+				bigmig_page_note(MENU_BIGMIG_CHIPSET1, bigmig_config.dtree_on ? "DevTree ON after Reset"
+				                                                              : "DevTree OFF after Reset", 2500);
+#else
 				Info(bigmig_config.dtree_on ? "Emu68 DevTree ON after Reset" : "Emu68 DevTree OFF after Reset", 2500);
+#endif
 				menustate = MENU_BIGMIG_CHIPSET1;
 			}
 			else if (menusub == 4)
@@ -1097,6 +1385,17 @@
 			}
 			else if (menusub == 3 || menusub == 5)
 			{
+#ifdef BIGMIG_DE25
+				if (menusub == 3)
+					bigmig_page_note(MENU_BIGMIG_CHIPSET1, "ZZ9000 RTG: always on (DE25)", 2500);
+				else
+				{
+					bigmig_config.ahi_off = !bigmig_config.ahi_off;
+					bigmig_feats_publish();
+					bigmig_page_note(MENU_BIGMIG_CHIPSET1, bigmig_config.ahi_off ? "AHI/MHI OFF after Reset"
+					                                                             : "AHI/MHI ON after Reset", 2500);
+				}
+#else
 				if (menusub == 3) {
 					bigmig_config.rtg_off = !bigmig_config.rtg_off;
 					if (bigmig_config.rtg_off) {
@@ -1113,12 +1412,17 @@
 				                                            : "ZZ9000 RTG ON after the next Reset")
 				                  : (bigmig_config.ahi_off ? "BigMig AHI/MHI OFF after the next Reset"
 				                                            : "BigMig AHI/MHI ON after the next Reset"), 2500);
+#endif
 				menustate = MENU_BIGMIG_CHIPSET1;
 			}
 			else if (menusub == 10)
 			{
 				menustate = MENU_BIGMIG_MAIN1;
+#ifdef BIGMIG_DE25
+				menusub = 11;
+#else
 				menusub = 10;
+#endif
 			}
 		}
 
@@ -1129,7 +1433,11 @@
 		else if (back || left)
 		{
 			menustate = MENU_BIGMIG_MAIN1;
+#ifdef BIGMIG_DE25
+			menusub = 11;
+#else
 			menusub = 10;
+#endif
 		}
 		break;
 
@@ -1403,7 +1711,11 @@
 				if (select)
 				{
 					menustate = MENU_BIGMIG_MAIN1;
+#ifdef BIGMIG_DE25
+					menusub = 12;
+#else
 					menusub = 11;
+#endif
 				}
 				break;
 			}
@@ -1415,7 +1727,11 @@
 		else if (back || left)
 		{
 			menustate = MENU_BIGMIG_MAIN1;
+#ifdef BIGMIG_DE25
+			menusub = 12;
+#else
 			menusub = 11;
+#endif
 		}
 		break;
 
@@ -1537,7 +1853,11 @@
 		if (menu || back || left || (select && menusub == 6))
 		{
 			menustate = MENU_BIGMIG_MAIN1;
+#ifdef BIGMIG_DE25
+			menusub = 13;
+#else
 			menusub = 12;
+#endif
 		}
 		else if (select || plus || minus)
 		{

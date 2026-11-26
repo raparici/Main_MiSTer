@@ -55,10 +55,30 @@ as rotated copies of the first 128 entries.  -- AMR
 #define OSD_CMD_DISABLE  0x40      // OSD disable command
 
 static int osd_size = 8;
+#ifdef MISTER_DE25
+/* DE25 (Ruben Aparicio @raparici): osd.v latches its 16-row ("highres") mode from a write command with
+   io_din[3] set (OSD_CMD_WRITE | 8 = 0x28) and clears the latch whenever the OSD is disabled. Upstream sends it
+   only from OsdMenuCtl(1), which menu.cpp calls only with fb_terminal on -- and on the DE25 fb_terminal is 0
+   (MiSTer.ini), so a 16-row menu would be clipped to 8 rows. So it is re-asserted whenever the OSD is taller than
+   8 rows or the core is the menu: when the size is set, before every enable (as Ahmad's MiSTer-DE25-Nano patch
+   0027, "reassert sixteen-row OSD for every full menu", does), and as the last command of every refresh. */
+static int osd_wants_highres()
+{
+	return osd_size > 8 || is_menu();
+}
+
+static void osd_assert_highres()
+{
+	spi_osd_cmd(OSD_CMD_WRITE | 8);
+}
+#endif
 
 void OsdSetSize(int n)
 {
 	osd_size = n;
+#ifdef MISTER_DE25
+	if (n > 8) osd_assert_highres();
+#endif
 }
 
 int OsdGetSize()
@@ -502,6 +522,9 @@ void OsdEnable(unsigned char mode)
 {
 	user_io_osd_key_enable(mode & DISABLE_KEYBOARD);
 	mode &= (DISABLE_KEYBOARD | OSD_MSG);
+#ifdef MISTER_DE25
+	if (osd_wants_highres()) osd_assert_highres();
+#endif
 	spi_osd_cmd(OSD_CMD_ENABLE | mode);
 }
 
@@ -679,5 +702,8 @@ void OsdUpdate()
 		}
 	}
 
+#ifdef MISTER_DE25
+	if (osdset && osd_wants_highres()) osd_assert_highres();   // the refresh's last OSD command
+#endif
 	osdset = 0;
 }

@@ -6,6 +6,9 @@
 #include <inttypes.h>
 #include <string.h>
 #include <stdio.h>
+#ifdef BIGMIG_DE25
+#include "support/bigmig/de25/bm25_affinity.h"
+#endif
 
 static constexpr uint32_t QUEUE_SIZE = 8;
 
@@ -79,11 +82,23 @@ void offload_start()
 
 	pthread_attr_init(&attr);
 
+#ifndef BIGMIG_DE25
 	cpu_set_t set;
 	CPU_ZERO(&set);
 	CPU_SET(0, &set);
 	pthread_attr_setaffinity_np(&attr, sizeof(set), &set);
+#else
+	bm25_attr_a55(&attr);
+	{
+		struct sched_param sp;
+		memset(&sp, 0, sizeof(sp));
+		pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+		pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+		pthread_attr_setschedparam(&attr, &sp);
+	}
+#endif
 
+#ifndef BIGMIG_DE25
 	if (emu68_amp_active())
 	{
 		struct sched_param sp;
@@ -93,6 +108,7 @@ void offload_start()
 		pthread_attr_setschedparam(&attr, &sp);
 		printf("[amp] offload worker: explicit SCHED_OTHER (no FIFO inheritance)\n");
 	}
+#endif
 
 	pthread_create(&s_thread_handle, &attr, worker_thread, nullptr);
 }

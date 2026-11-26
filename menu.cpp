@@ -64,11 +64,17 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "recent.h"
 #include "support.h"
 #include "bootcore.h"
+#ifdef MISTER_DE25
+#include "de25/de25_fan.h"
+#endif
 #include "ide.h"
 #include "profiling.h"
 #include "str_util.h"
 #include "autofire.h"
 #include "support/bigmig/usbwd.h"   // [usbwd] OSD key-slot accounting (set / delivered / lost)
+#ifdef BIGMIG_DE25
+#include "support/bigmig/de25/bm25_affinity.h"
+#endif
 
 /*menu states*/
 enum MENU
@@ -3437,10 +3443,14 @@ void HandleUI(void)
 			ttystatus = 0;
 			if (!ttypid)
 			{
+#ifndef BIGMIG_DE25
 				cpu_set_t set;
 				CPU_ZERO(&set);
 				CPU_SET(0, &set);
 				sched_setaffinity(0, sizeof(set), &set);
+#else
+				bm25_self_a55();
+#endif
 				setsid();
 				execl("/sbin/agetty", "/sbin/agetty",  "-a", "root", "-l", "/tmp/script", "--nohostname", "-L", "tty2", "linux", NULL);
 				exit(1); //should never be reached
@@ -7165,6 +7175,9 @@ void HandleUI(void)
 			OsdWrite(m+2, s, 0, 0);
 		}
 
+#ifdef MISTER_DE25
+		if (de25_fan_info(s, 30)) OsdWrite(m++, s, 0, 0); else
+#endif
 		OsdWrite(m++, "");
 		if (getStorage(0))
 		{
@@ -7545,10 +7558,14 @@ void HandleUI(void)
 			}
 			else {
 				pclose(script_pipe);
+#ifndef BIGMIG_DE25
 				cpu_set_t set;
 				CPU_ZERO(&set);
 				CPU_SET(1, &set);
 				sched_setaffinity(0, sizeof(set), &set);
+#else
+				bm25_self_a55();
+#endif
 				script_finished=true;
 				OsdWrite(OsdGetSize() - 1, "             OK", menusub == 0, 0);
 			};
@@ -7566,10 +7583,14 @@ void HandleUI(void)
 				pthread_t tid;
 				if (!pthread_create(&tid, NULL, close_pipe_async, p)) pthread_detach(tid);
 				else { printf("close_pipe_async: pthread_create failed\n"); pclose(p); }
+#ifndef BIGMIG_DE25
 				cpu_set_t set;
 				CPU_ZERO(&set);
 				CPU_SET(1, &set);
 				sched_setaffinity(0, sizeof(set), &set);
+#else
+				bm25_self_a55();
+#endif
 				script_finished = true;
 			};
 
@@ -8385,7 +8406,11 @@ void Info(const char *message, int timeout, int width, int height, int frame)
 	if (menustate <= MENU_INFO)
 	{
 		OSD_PrintInfo(message, &width, &height, frame);
+#ifndef BIGMIG_DE25
 		InfoEnable(is_bigmig() ? bigmig_info_x(width) : 20, (cfg.direct_video && get_vga_fb()) ? 30 : 10, width, height);   // support/bigmig/
+#else
+		InfoEnable(20, (cfg.direct_video && get_vga_fb()) ? 30 : 10, width, height);
+#endif
 		OsdSetSize(16);
 
 		menu_timer = GetTimer(timeout);

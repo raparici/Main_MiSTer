@@ -18,6 +18,9 @@
 #include <sys/stat.h>
 
 #include "bigmig_update.h"
+#ifdef BIGMIG_DE25
+#include "de25/bm25_affinity.h"
+#endif
 
 static struct bigmig_update_info g_info;
 static pid_t g_pid = 0;
@@ -118,10 +121,14 @@ pid_t bigmig_update_spawn(const char *result, const char *log, const char *manif
 		sched_setscheduler(0, SCHED_OTHER, &sp);
 		if (nice(10) == -1 && errno) { /* best effort; never fatal */ }
 
+#ifndef BIGMIG_DE25
 		cpu_set_t set;
 		CPU_ZERO(&set);
 		CPU_SET(0, &set);
 		sched_setaffinity(0, sizeof(set), &set);
+#else
+		bm25_self_a55();
+#endif
 		setsid();
 
 		int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);

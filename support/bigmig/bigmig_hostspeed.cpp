@@ -363,6 +363,7 @@ int bigmig_host_speed_apply(int idx)
 	return cur > 0 ? cur : 0;
 }
 
+#ifndef BIGMIG_DE25     /* the park is the DE10's (see bigmig_host_speed_set) */
 #define HS_NOQUIESCE_FLAG "/media/fat/config/BigMig.hs_noquiesce"
 
 static int hs_set_deferred(int idx, const char *why)
@@ -442,6 +443,7 @@ static int hs_set_live_gated(int idx)
 	if (hs_notice[0]) printf("[hostspeed] %s\n", hs_notice);
 	return (hs_settled && got == hs_khz[idx]) ? BIGMIG_HS_APPLIED : BIGMIG_HS_DEFERRED;
 }
+#endif /* !BIGMIG_DE25 */
 
 int bigmig_host_speed_set(int idx)
 {
@@ -453,7 +455,15 @@ int bigmig_host_speed_set(int idx)
 		int cur_max = hs_read_int(HS_MAXF);
 		if (cur_max == hs_khz[idx]) return BIGMIG_HS_APPLIED;   // nothing to change anyway
 		if (hs_khz[idx] == HS_BOOT_KHZ && !hs_policy_present()) return BIGMIG_HS_APPLIED;
+#ifndef BIGMIG_DE25
 		return hs_set_live_gated(idx);
+#else
+		printf("[hostspeed] %s saved but NOT applied now: this kernel gates cfg_clk and\n"
+		       "[hostspeed] h2f_user0_clk (our whole seam) across a VCO change, under a\n"
+		       "[hostspeed] stop_machine() that does not stop core#1.  It takes effect at the\n"
+		       "[hostspeed] next Reset, with the accelerator held.\n", hs_label[idx]);
+		return BIGMIG_HS_DEFERRED;
+#endif
 	}
 
 	if (!bigmig_host_speed_apply(idx)) return BIGMIG_HS_NO_DRIVER;

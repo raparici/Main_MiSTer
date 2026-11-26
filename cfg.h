@@ -114,6 +114,17 @@ typedef struct {
 	uint16_t hdmi_off;
 	uint32_t keyboard_as_joystick[256];
 	uint8_t sanity_check;
+#ifdef MISTER_DE25
+	char bigmig_dtb[1024];   // support/bigmig/ (DE25): the synthetic DTB handed to Emu68; empty = the loader's default
+	uint8_t fan_mode;            // 0 = leave the controller alone, 1 = automatic curve, 2 = fixed duty
+	uint8_t fan_control;         // 0 = decide by measurement, 1 = the chip runs the curve, 2 = Main runs it
+	uint8_t fan_min_duty;        // % at and below fan_temp_low (the fan never stops)
+	uint8_t fan_temp_low;        // C (die) where the curve starts rising
+	uint8_t fan_temp_full;       // C (die) where the fan reaches 100 %
+	uint8_t fan_fixed_duty;      // % for fan_mode=2
+	uint8_t fan_alarm_temp;      // C (die): OSD alarm + 100 %
+	uint8_t fan_unmanaged_duty;  // % left before loading a core (when Main runs the curve)
+#endif
 } cfg_t;
 
 extern cfg_t cfg;

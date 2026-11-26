@@ -26,4 +26,8 @@ extern char         bigmighd_reject_msg[96];
 
 int bigmig_hdd_present(int unit);
 
+#ifdef BIGMIG_DE25
+/* DE25: bigmighd_start() through the loader's open /dev/bigmig_amp (bigmighd.cpp de25_map). */
+void bigmighd_start_de25(int amp_fd);
+#endif
 #endif

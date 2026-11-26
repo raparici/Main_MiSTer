@@ -27,8 +27,14 @@
 extern "C" {
 #endif
 
+#ifdef MISTER_DE25
+/* DE25 (aarch64), Ruben Aparicio (@raparici): GCC's __thread, because -std=gnu99 has no C11 thread_local */
+static __thread ucontext_t co_primary;
+static __thread ucontext_t* co_running = 0;
+#else
 static thread_local ucontext_t co_primary;
 static thread_local ucontext_t* co_running = 0;
+#endif
 
 cothread_t co_active() {
   if(!co_running) co_running = &co_primary;

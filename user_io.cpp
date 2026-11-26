@@ -42,6 +42,9 @@
 #include "frame_timer.h"
 #include "scaler.h"
 #include "support.h"
+#ifdef MISTER_DE25
+#include "de25/de25_devmem.h"
+#endif
 
 static char core_path[1024] = {};
 static char rbf_path[1024] = {};
@@ -219,6 +222,12 @@ char is_arcade()
 static int is_menu_type = 0;
 char is_menu()
 {
+#ifdef MISTER_DE25
+	/* DE25 (Ruben Aparicio @raparici): is_menu() runs before the core name is read (OsdSetSize() early in
+	   user_io_init), and a latch taken then said "not the menu" for the menu core: 8-row OSD, no auto-open.
+	   Latch only once the name is known. */
+	if (!is_menu_type && !orig_name[0]) return 0;
+#endif
 	if (!is_menu_type) is_menu_type = strcasecmp(orig_name, "MENU") ? 2 : 1;
 	return (is_menu_type == 1);
 }
@@ -472,6 +481,9 @@ void user_io_read_core_name()
 	is_saturn_type = 0;
 	is_n64_type = 0;
 	is_uneon_type = 0;
+#ifdef BIGMIG_DE25
+	bigmig_name_forget();   // support/bigmig/: is_bigmig()'s latch lives in bigmig_user_io.inc
+#endif
 	core_name[0] = 0;
 
 	char *p = user_io_get_confstr(0);
@@ -693,6 +705,22 @@ int user_io_get_joy_transl()
 static int use_cheats = 0;
 static uint32_t ss_base = 0;
 static uint32_t ss_size = 0;
+#ifdef MISTER_DE25
+static void de25_ss_window(uint32_t *base, uint32_t *size)
+{
+	if (!*base) return;
+	if (*base < 0x30000000)
+	{
+		printf("DE25: save states OFF for this core: base 0x%X is fabric space on this board\n", *base);
+		*base = 0;
+		*size = 0;
+		return;
+	}
+	uint32_t phys = *base | 0x80000000;
+	if (phys != *base) printf("DE25: save-state window 0x%X relocated to DDR 0x%X\n", *base, phys);
+	*base = phys;
+}
+#endif
 static uint32_t uart_speeds[13] = {};
 static char uart_speed_labels[13][32] = {};
 static uint32_t midi_speeds[13] = {};
@@ -755,6 +783,9 @@ static void parse_config()
 						ss_base = 0;
 						printf("Invalid base!\n");
 					}
+#ifdef MISTER_DE25
+					else de25_ss_window(&ss_base, &ss_size);
+#endif
 				}
 
 				if (!strncasecmp(p, "UART", 4))
@@ -1084,6 +1115,9 @@ static void parse_config()
 	{
 		ss_base = 0x3E000000;
 		ss_size = 0x100000;
+#ifdef MISTER_DE25
+		de25_ss_window(&ss_base, &ss_size);   // 0xBE000000
+#endif
 	}
 }
 
@@ -1412,6 +1446,9 @@ void user_io_init(const char *path, const char *xml)
 {
 	char *name;
 	static char mainpath[512];
+#ifdef BIGMIG_DE25
+	bigmig_io_init();   // support/bigmig/
+#endif
 	core_name[0] = 0;
 	disable_osd = 0;
 
@@ -1502,7 +1539,9 @@ void user_io_init(const char *path, const char *xml)
 		app_restart(path, xml, main);
 	}
 
+#ifndef BIGMIG_DE25
 	bigmig_sidecar_ensure(path);
+#endif
 
 	uint8_t hotswap[4] = {};
 	ide_reset(hotswap);
@@ -1978,7 +2017,11 @@ int process_ss(const char *rom_name, int enable)
 			else
 			{
 				ss_cnt[i] = 0xFFFFFFFF;
+#ifndef MISTER_DE25
 				memset(base[i], 0, len);
+#else
+				de25_devmem_fill(base[i], 0, len);   // a /dev/mem Device mapping takes no memset
+#endif
 
 				if (!i)
 				{
@@ -1999,12 +2042,29 @@ int process_ss(const char *rom_name, int enable)
 					}
 					else
 					{
+#ifndef MISTER_DE25
 						int ret = FileReadAdv(&f, base[i], len);
+#else
+						// the file goes through a heap buffer, never straight into the Device mapping
+						int ret = -1;
+						uint8_t *tmp = (uint8_t *)malloc(len);
+						if (!tmp) printf("process_ss: no memory for slot %d (%u bytes): not loaded\n", i + 1, len);
+						else
+						{
+							ret = FileReadAdv(&f, tmp, len);
+							if (ret > 0) de25_devmem_copy_to(base[i], tmp, (uint32_t)ret);
+							free(tmp);
+						}
+#endif
 						FileClose(&f);
 						printf("process_ss: read %d bytes from file: %s\n", ret, ss_name);
 					}
 				}
+#ifndef MISTER_DE25
 				*(uint32_t*)(base[i]) = 0xFFFFFFFF;
+#else
+				*(volatile uint32_t*)(base[i]) = 0xFFFFFFFF;
+#endif
 			}
 
 			map_addr += len;
@@ -2026,8 +2086,13 @@ int process_ss(const char *rom_name, int enable)
 	{
 		if (base[i])
 		{
+#ifndef MISTER_DE25
 			uint32_t curcnt = ((uint32_t*)(base[i]))[0];
 			uint32_t size = ((uint32_t*)(base[i]))[1];
+#else
+			uint32_t curcnt = ((volatile uint32_t*)(base[i]))[0];
+			uint32_t size = ((volatile uint32_t*)(base[i]))[1];
+#endif
 
 			if (curcnt != ss_cnt[i])
 			{
@@ -2039,6 +2104,26 @@ int process_ss(const char *rom_name, int enable)
 					Info("Saving the state", 500);
 
 					*ss_sufx = i + '1';
+#ifdef MISTER_DE25
+					// the window is copied to a heap buffer first, then written
+					uint8_t *tmp = (uint8_t *)malloc(size);
+					if (!tmp) printf("process_ss: no memory for slot %d (%u bytes): not saved\n", i + 1, size);
+					else
+					{
+						de25_devmem_copy_from(tmp, base[i], size);
+						if (FileOpenEx(&f, ss_name, O_CREAT | O_TRUNC | O_RDWR | O_SYNC))
+						{
+							int ret = FileWriteAdv(&f, tmp, size);
+							FileClose(&f);
+							printf("Wrote %d bytes to file: %s\n", ret, ss_name);
+						}
+						else
+						{
+							printf("Unable to create file: %s\n", ss_name);
+						}
+						free(tmp);
+					}
+#else
 					if (FileOpenEx(&f, ss_name, O_CREAT | O_TRUNC | O_RDWR | O_SYNC))
 					{
 						int ret = FileWriteAdv(&f, base[i], size);
@@ -2049,6 +2134,7 @@ int process_ss(const char *rom_name, int enable)
 					{
 						printf("Unable to create file: %s\n", ss_name);
 					}
+#endif
 				}
 			}
 		}
@@ -2898,6 +2984,16 @@ int user_io_file_tx(const char* name, unsigned char index, char opensave, char m
 		}
 	}
 
+#ifdef MISTER_DE25
+	/* DE25 (Ruben Aparicio @raparici): fpga_mem(load_addr) is the lightweight bridge on this board, not DDR.
+	   No direct-DDR upload: the file is not delivered at all (feeding it over the SPI download instead would hand
+	   such a core data on a channel it does not expect). */
+	if (dosend && load_addr)
+	{
+		printf("DE25: direct-DDR load to 0x%X is not supported on this board -- %s was NOT delivered\n", load_addr, name);
+		dosend = 0;
+	}
+#endif
 	if (dosend && load_addr >= 0x20000000 && (load_addr + bytes2send) <= 0x40000000)
 	{
 		uint32_t map_size = bytes2send + ((is_snes() && load_addr < 0x22000000) ? 0x800000 : 0);
@@ -3132,7 +3228,11 @@ void user_io_set_ini(int ini_num)
 	if (FileExists(cfg_get_name(ini_num)))
 	{
 		altcfg(ini_num);
+#ifndef MISTER_DE25
 		fpga_load_rbf(name, NULL, xml);
+#else
+		de25_main_restart(rbf_path[0] ? name : "", xml);
+#endif
 	}
 }
 

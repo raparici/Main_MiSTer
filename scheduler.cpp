@@ -12,6 +12,9 @@
 #include "osd.h"
 #include "profiling.h"
 #include "video.h"
+#ifdef MISTER_DE25
+#include "de25/de25_fan.h"
+#endif
 
 static cothread_t co_scheduler = nullptr;
 static cothread_t co_poll = nullptr;
@@ -38,6 +41,9 @@ static void scheduler_co_poll(void)
 			frame_timer();
 			input_poll(0);
 			video_poll();
+#ifdef MISTER_DE25
+			de25_fan_poll();
+#endif
 		}
 
 		scheduler_yield();
@@ -67,11 +73,18 @@ static void scheduler_schedule(void)
 	}
 	else
 	{
+#ifdef BIGMIG_DE25
+		{
+			struct timespec ts = { 0, 300 * 1000 };
+			clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+		}
+#else
 		if (emu68_amp_active())
 		{
 			struct timespec ts = { 0, emu68_launch_active() ? 5000 * 1000 : 300 * 1000 };
 			clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
 		}
+#endif
 		co_last = co_poll;
 		co_switch(co_poll);
 	}

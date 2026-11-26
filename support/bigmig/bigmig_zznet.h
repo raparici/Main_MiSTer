@@ -12,4 +12,7 @@ void bigmig_zznet_start(void);
 void bigmig_zznet_poll(void);
 void bigmig_zznet_stop(void);
 void bigmig_zznet_set_mode(int mode);
+#ifdef BIGMIG_DE25
+void bigmig_zznet_start_de25(int amp_fd);
+#endif
 #endif

@@ -26,6 +26,14 @@
 #define UAESND_RING_BYTES   0x10000u
 #define UAESND_CTRL_OFF     0x10000u        // CTRL sits right after the ring
 #define UAESND_MAP_LEN      (UAESND_RING_BYTES + 0x1000u)
+#ifdef BIGMIG_DE25
+#include "../../de25/include/bigmig_de25.h"
+#undef UAESND_RING_PHYS
+#define UAESND_RING_PHYS ((uint32_t)BM25_UAESND_PA)
+static_assert(UAESND_MAP_LEN == BM25_UAESND_SIZE, "the contract's UAESND window is the DE10's ring + ctrl page");
+static volatile uint8_t *s_de25_ring;
+#define BM25_MRAUDIO_KO "/media/fat/linux/mister_audio_de25.ko"
+#endif
 #define C_MAGIC   0x00u
 #define C_PROD    0x04u
 #define C_CONS    0x08u
@@ -97,6 +105,13 @@ static long mraudio_len(void)
 	if (!p) return -1;
 	return strtol(p + 4, NULL, 10);
 }
+#ifdef BIGMIG_DE25
+static uint64_t pump_device_frames(void)
+{
+	long len = mraudio_len();
+	return (len > 0) ? (uint64_t)len / BYTES_FRAME : 0u;
+}
+#endif
 
 #define UAESND_PUMP_FIFO_PRIO 47
 
@@ -123,6 +138,9 @@ static void *pump_thread(void *)
 	int      stg_was_idle = 0;
 	int      combine_active = 0;             // 1 = MHI is engaged; wall-clock paced
 	uint64_t cb_written = 0, cb_t0_us = 0, cb_last_check_us = 0;
+#ifdef BIGMIG_DE25
+	uint32_t cb_entries = 0;
+#endif
 
 	while (!g_quit)
 	{
@@ -258,7 +276,16 @@ static void *pump_thread(void *)
 			if (!combine_active)             // entering combine: baseline the clock
 			{
 				combine_active = 1;
+#ifdef BIGMIG_DE25
+				cb_t0_us = now_us; cb_last_check_us = now_us;
+				cb_written = pump_device_frames();
+				cb_entries++;
+				if (cb_entries <= 8u || cb_entries % 100u == 0u)
+					printf("[uaesnd] MHI combine leg on (#%u, the device holds %llu frames)\n", cb_entries,
+					       (unsigned long long)cb_written);
+#else
 				cb_t0_us = now_us; cb_last_check_us = now_us; cb_written = 0;
+#endif
 			}
 			uint64_t due = (now_us - cb_t0_us)*OUT_RATE/1000000ull
 			             + LEAD_TARGET_B/BYTES_FRAME;
@@ -326,10 +353,17 @@ static void *pump_thread(void *)
 			clock_gettime(CLOCK_MONOTONIC, &ts0);
 			t0_us = (uint64_t)ts0.tv_sec * 1000000ull + (uint64_t)ts0.tv_nsec / 1000ull;
 			last_check_us = t0_us;
+#ifdef BIGMIG_DE25
+			written = pump_device_frames();
+			active = 1;
+			printf("[uaesnd] pump active (clock-paced, %u ms target in the device, holding %llu frames)\n",
+			       LEAD_TARGET_MS, (unsigned long long)written);
+#else
 			written = 0;
 			active = 1;
 			printf("[uaesnd] pump active (clock-paced, %u ms target in the device)\n",
 			       LEAD_TARGET_MS);
+#endif
 		}
 
 		// ---- the beat: wall clock, not the status file ----------------------
@@ -390,15 +424,58 @@ static void *pump_thread(void *)
 	return NULL;
 }
 
+#ifdef BIGMIG_DE25
+/* DE25: /dev/MrAudio is a module of ours (de25/kmod/mister_audio_de25.ko), loaded here when absent, as the
+ * loader loads bigmig_amp.ko. Loading touches no fabric (the module reads its LW-bridge block only at open);
+ * a core without the ALSA player answers its open() for writing with ENODEV, and the pump keeps retrying. */
+static void bm25_mraudio_load(void)
+{
+	if (access("/dev/MrAudio", F_OK) == 0) return;
+	printf("[uaesnd] DE25: /dev/MrAudio absent -- insmod %s\n", BM25_MRAUDIO_KO);
+	FILE *p = popen("insmod " BM25_MRAUDIO_KO " 2>&1", "r");
+	if (!p) { printf("[uaesnd] DE25: popen(insmod) failed (%s)\n", strerror(errno)); return; }
+	char line[256];
+	while (fgets(line, sizeof line, p)) printf("[uaesnd] DE25: insmod: %s", line);
+	int st = pclose(p);
+	for (int i = 0; i < 100 && access("/dev/MrAudio", F_OK) != 0; i++) usleep(10000);
+	printf("[uaesnd] DE25: insmod status %d, /dev/MrAudio %s\n", st,
+	       access("/dev/MrAudio", F_OK) == 0 ? "present" : "STILL ABSENT (no audio)");
+}
+
+/* DE25: map the ring window with the loader's descriptor and MHI's windows
+ * (mhi_decode_core0.c), from the loader once /dev/bigmig_amp is open -- before core identify's
+ * bigmig_uaesnd_start() needs them. Idempotent: a relaunch finds them mapped. */
+void bigmig_uaesnd_start_de25(int amp_fd)
+{
+	if (!s_de25_ring)
+	{
+		void *m = mmap(NULL, BM25_UAESND_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, amp_fd, (off_t)BM25_UAESND_PA);
+		if (m == MAP_FAILED)
+		{
+			printf("[uaesnd] DE25: cannot map the ring at %08X (%s) -- no audio pump\n", (uint32_t)BM25_UAESND_PA,
+			       strerror(errno));
+			return;
+		}
+		s_de25_ring = (volatile uint8_t *)m;
+	}
+	mhi_core0_map_de25(amp_fd);
+}
+#endif
 void bigmig_uaesnd_start(void)
 {
 	if (g_running) return;
 
+#ifdef BIGMIG_DE25
+	if (!s_de25_ring) { printf("[uaesnd] DE25: the ring window is not mapped -- no audio pump\n"); return; }
+	void *m = (void *)s_de25_ring;
+	bm25_mraudio_load();
+#else
 	int fd = open("/dev/mem", O_RDWR | O_SYNC);
 	if (fd < 0) { printf("[uaesnd] /dev/mem open failed\n"); return; }
 	void *m = mmap(0, UAESND_MAP_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, UAESND_RING_PHYS);
 	close(fd);
 	if (m == MAP_FAILED) { printf("[uaesnd] mmap failed\n"); return; }
+#endif
 	g_map = (volatile uint8_t *)m;
 	g_fd = 0;
 
@@ -439,7 +516,9 @@ void bigmig_uaesnd_start(void)
 	{
 		printf("[uaesnd] pump thread would not start (%s)\n", strerror(rc));
 		mhi_core0_stop();
+#ifndef BIGMIG_DE25
 		munmap(m, UAESND_MAP_LEN);
+#endif
 		g_map = NULL;
 		return;
 	}
@@ -454,7 +533,11 @@ void bigmig_uaesnd_stop(void)
 	if (!g_running) return;
 	g_quit = 1;
 	pthread_join(g_thread, NULL);
+#ifdef BIGMIG_DE25
+	g_map = NULL;               /* the window stays mapped for the life of Main (bigmig_uaesnd_start_de25) */
+#else
 	if (g_map) { munmap((void *)g_map, UAESND_MAP_LEN); g_map = NULL; }
+#endif
 	g_running = 0;
 	printf("[uaesnd] pump stopped\n");
 }

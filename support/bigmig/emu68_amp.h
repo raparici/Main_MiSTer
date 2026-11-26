@@ -12,6 +12,9 @@
 extern "C" {
 #endif
 
+#ifdef BIGMIG_DE25
+#else
+#endif
 int emu68_amp_active(void);
 
 int emu68_killswitch_engaged(void);

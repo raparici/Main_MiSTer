@@ -33,6 +33,13 @@
 #include "../../user_io.h"
 
 char is_bigmig();
+#ifdef BIGMIG_DE25
+/* DE25 (Ruben Aparicio (@raparici)): forget is_bigmig()'s verdict; user_io_read_core_name()
+   calls it beside upstream's own resets, so the latch follows the core name it was taken from. */
+#endif
+#ifdef BIGMIG_DE25
+void bigmig_name_forget(void);
+#endif
 
 #define tk_mark(what)   do { } while (0)
 #define tk_watchdog(on) do { } while (0)
@@ -45,9 +52,19 @@ bool bigmig_vsync_pending(void);                        /* a held change waits f
 bool bigmig_vsync_should_set(const uint32_t *items, double fpix);
 void bigmig_vsync_wait(void);                           /* UIO_WAIT_VSYNC before UIO_SET_VIDEO (guarded)        */
 const char *bigmig_video_mode_tag(int rtg);     /* short form for the OSD title: 3 chars  */
+#ifdef BIGMIG_DE25
+int de25_scaler_fb_active(void);
+int emu68_de25_host_temp_mc(void);
+int emu68_de25_jit_live(void);
+int emu68_de25_jit_cache_live(int *guest);
+int emu68_de25_jit_caps(void);
+#endif
 
 void InfoQueued(const char *message, int timeout = 2000);
 
+#ifdef BIGMIG_DE25
+void bigmig_io_init(void);     /* user_io: init starts, before anything resets the core */
+#endif
 void bigmig_core_init(void);   /* user_io: the core has just been loaded */
 void bigmig_poll(void);        /* user_io: the per-round machine poll     */
 

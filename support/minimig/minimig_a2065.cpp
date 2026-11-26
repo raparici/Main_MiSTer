@@ -573,6 +573,9 @@ void a2065_stop(void)
 
 void a2065_start(void)
 {
+#ifdef BIGMIG_DE25
+	return;
+#endif
 	if(!map)
 	{
 		map = (volatile uint8_t *)shmem_map(DDR3_FLAT_BASE, DDR3_FLAT_WINDOW_SIZE);

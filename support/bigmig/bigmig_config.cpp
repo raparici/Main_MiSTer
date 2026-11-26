@@ -52,13 +52,24 @@ static_assert(sizeof(BIGMIG_CFG_ID) - 1 == sizeof(((bigmig_configTYPE *)0)->id),
 
 const char *bigmig_memory_chip_msg[] = { "512K", "1M",   "1.5M", "2M" };
 const char *bigmig_memory_slow_msg[] = { "none", "512K", "1M",   "1.5M" };
+#ifdef BIGMIG_DE25
+#else
+#endif
+#ifdef BIGMIG_DE25
+const char *bigmig_memory_fast_msg[] = { "none", "2M", "4M", "8M", BIGMIG_FAST_TOTAL_MSG, BIGMIG_FAST_TOTAL_MSG, BIGMIG_FAST_TOTAL_MSG, BIGMIG_FAST_TOTAL_MSG };
+#else
 const char *bigmig_memory_fast_msg[] = { "none", "2M", "4M", "8M", "264M", "264M", "264M", "264M" };
+#endif
 const char *bigmig_chipset_msg[] = { "OCS-A2000", "OCS-A1000", "ECS", "---", "---", "---", "AGA", "---" };
 static const char *bigmig_softcpu_msg[] = { "68000", "68010", "-----", "68020" };
 
 const char* bigmig_cpu_name(unsigned char cpu)
 {
+#ifdef BIGMIG_DE25
+	return (cpu & BIGMIG_CPU_EMU68) ? BIGMIG_EMU68_NAME : bigmig_softcpu_msg[cpu & 0x03];
+#else
 	return (cpu & BIGMIG_CPU_EMU68) ? "Emu68-A9" : bigmig_softcpu_msg[cpu & 0x03];
+#endif
 }
 
 const char *bigmig_video_type_label(int rtg)
@@ -417,6 +428,9 @@ static char* GetConfigurationName(int num, int chk)
 
 int bigmig_cfg_legacy_floppy = 0;
 
+#ifdef BIGMIG_DE25
+#else
+#endif
 static void bigmig_cfg_migrate(bigmig_configTYPE *c)
 {
 	if (c->version < 7)
@@ -429,10 +443,18 @@ static void bigmig_cfg_migrate(bigmig_configTYPE *c)
 		c->a3d_wait_exact = 0;
 	if (c->version < 14)
 		c->ommx_on = 1;
+#ifdef BIGMIG_DE25
+	if (c->version < 15)
+		c->a3d_flip_vsync = 0;
+#else
 	if (c->version < 16)
 		c->guest_mmu = 0;
+#endif
 }
 
+#ifdef BIGMIG_DE25
+#else
+#endif
 static void bigmig_cfg_normalise(bigmig_configTYPE *c)
 {
 	c->jitstats_off      = 0;
@@ -447,9 +469,16 @@ static void bigmig_cfg_normalise(bigmig_configTYPE *c)
 	c->scanlines         = bigmig_scanlines_canon(c->scanlines);
 	c->a3d_wait_exact    = (c->a3d_wait_exact == 1u) ? 1u : 0u;
 	c->zznet_on          = bigmig_zznet_mode_canon(c->zznet_on);
+#ifdef BIGMIG_DE25
+	c->a3d_flip_vsync    = (c->a3d_flip_vsync == 1u) ? 1u : 0u;
+#else
 	c->guest_mmu         = (c->guest_mmu == 1u) ? 1u : 0u;
+#endif
 }
 
+#ifdef BIGMIG_DE25
+#else
+#endif
 void bigmig_feats_publish(void)
 {
 	bigmig_cfg_normalise(&bigmig_config);
@@ -469,8 +498,13 @@ void bigmig_feats_publish(void)
 	                   (int)bigmig_blt_pace_wire(bigmig_config.blt_pace),
 	                   bigmig_config.inloop_off,
 	                   bigmig_config.dtree_on,
+#ifdef BIGMIG_DE25
+	                   bigmig_config.a3d_wait_exact,
+	                   bigmig_config.a3d_flip_vsync);
+#else
 	                   bigmig_config.a3d_wait_exact,
 	                   bigmig_config.guest_mmu);
+#endif
 }
 
 int bigmig_cfg_save(int num)
@@ -666,6 +700,12 @@ static int bigmig_cfg_read(const char *filename, bigmig_configTYPE *out, int *le
 		if (nf.version < 14)
 			printf("[bigmig-cfg] v%u file: ommx_on %u -> OMMX ON (Default since cfg v14; the file is not rewritten)\n",
 			       nf.version, nf.ommx_on);
+#ifdef BIGMIG_DE25
+#endif
+#ifdef BIGMIG_DE25
+		if (nf.version < 15)
+			printf("[bigmig-cfg] v%u file: 3D VSync absent -> Off (Default, cfg v15)\n", nf.version);
+#endif
 		if (nf.version < 10)
 			printf("[bigmig-cfg] v%u file: Blt Pace absent -> Tuned (Default), InnerLoop absent -> ON (Default) "
 			       "(0.9.298, cfg v10)\n", nf.version);
@@ -714,8 +754,13 @@ const char* bigmig_get_cfg_info(int num, int label)
 	if (label && !tmpconf.kickstart[sizeof(tmpconf.kickstart) - 1] && tmpconf.label[0])
 		return tmpconf.label;
 
+#ifdef BIGMIG_DE25
+	if ((tmpconf.cpu & BIGMIG_CPU_EMU68) && (!strncmp(tmpconf.info, "020", 3) || !strncmp(tmpconf.info, "060", 3)))
+		memcpy(tmpconf.info, "040", 3);
+#else
 	if ((tmpconf.cpu & BIGMIG_CPU_EMU68) && !strncmp(tmpconf.info, "020", 3) && tmpconf.cpu_model)
 		memcpy(tmpconf.info, tmpconf.cpu_model == 2 ? "060" : "040", 3);
+#endif
 
 	return tmpconf.info;
 }
@@ -886,7 +931,11 @@ static void ApplyConfiguration(char reloadkickstart)
 		if (emu68_is_started())
 		{
 			emu68_log("Emu68-A9 already running — chipset-only reset, accelerator left alone.");
+#ifdef BIGMIG_DE25
+			Info(BIGMIG_EMU68_NAME " already running\n(chipset reset only)", 3000);
+#else
 			Info("Emu68-A9 already running\n(chipset reset only)", 3000);
+#endif
 		}
 		else
 		{
@@ -970,6 +1019,10 @@ int bigmig_cfg_load(int num, char reload_kick)
 		bigmig_cfg_legacy_floppy = 0;
 		bigmig_BootPrintEx(">>> No config found. Using defaults. <<<");
 	}
+#ifdef BIGMIG_DE25
+	bigmig_config.cpu_model = 1;
+	bigmig_config.rtg_off = 0;
+#endif
 
 	for (int i = 0; i < 4; i++)
 	{

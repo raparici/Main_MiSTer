@@ -16,8 +16,10 @@
 #include "../../file_io.h"
 #include "bigmig_config.h"
 #include "../minimig/minimig_fdd.h"   /* df[] + InsertFloppy: the ADF driver, used AS-IS */
+#ifndef BIGMIG_DE25
 #include "../minimig/akiko_cd32.h"
 #include "../minimig/cdtv_cd.h"
+#endif
 #include "../../cfg.h"
 
 static uint8_t buffer[1024];
@@ -424,7 +426,11 @@ void bigmig_BootInit()
 		bigmig_BootPrintEx("Original Minimig by Dennis van Weeren");
 		bigmig_BootPrintEx("Updates by Jakub Bednarski, Tobias Gubener, Sascha Boing, A.M. Robinson & others");
 		bigmig_BootPrintEx(" ");
+#ifdef BIGMIG_DE25
+		bigmig_BootPrintEx(BIGMIG_EMU68_NAME " hybrid CPU by Ruben Aparici. Emu68 by Michal Schulz.");
+#else
 		bigmig_BootPrintEx("Emu68-A9 hybrid CPU by Ruben Aparici. Emu68 by Michal Schulz.");
+#endif
 		bigmig_BootPrintEx(" ");
 	}
 
@@ -459,8 +465,13 @@ void bigmig_BootInit()
 		}
 	}
 
+#ifdef BIGMIG_DE25
+#else
+#endif
+#ifndef BIGMIG_DE25
 	akiko_cd32_init();
 	cdtv_cd_init();
+#endif
 }
 
 void bigmig_BootPrintEx(const char * str)

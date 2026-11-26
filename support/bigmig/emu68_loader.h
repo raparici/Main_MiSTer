@@ -5,6 +5,9 @@
 
 /* BigMig: the Emu68 loader, its memory map and its health page. */
 
+#ifdef BIGMIG_DE25
+#else
+#endif
 #ifndef EMU68_LOADER_H
 #define EMU68_LOADER_H
 
@@ -13,6 +16,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+#ifndef BIGMIG_DE25   /* DE10 addresses: the whole map below, through EMU68_PL310_* */
 
 #define EMU68_CARVEOUT_BASE      0x28000000u  /* top of the FPGA-reserved DDR carveout   */
 #define EMU68_CARVEOUT_TOP       0x40000000u
@@ -61,6 +65,7 @@ extern "C" {
 #define EMU68_PL310_PF_DBL_LINEFILL (1u << 30)   /* double linefill enable               */
 #define EMU68_PL310_PF_INSTR        (1u << 29)   /* instruction prefetch enable          */
 #define EMU68_PL310_PF_DATA         (1u << 28)   /* data prefetch enable                 */
+#endif /* !BIGMIG_DE25 -- DE10 addresses */
 
 /* Default asset paths (overridable at the call site). */
 #define EMU68_DEFAULT_IMG_PATH   "/media/fat/linux/Emu68.img"
@@ -70,7 +75,9 @@ const char *emu68_default_kick_path(void);
 
 #define EMU68_STOP_SETTLE_US     20000u
 
+#ifndef BIGMIG_DE25   /* DE10 address; on the DE25 every page below is in the contract block */
 #define EMU68_HEALTH_PA           0x287F0000u
+#endif
 
 #define EMU68_EXTROM_DESC_PA      (EMU68_HEALTH_PA + 0x5000u)
 #define EMU68_EXTROM_DESC_MAGIC   0x58524D31u  /* 'XRM1'; mismatch => firmware does NOTHING */
@@ -126,11 +133,14 @@ const char *emu68_default_kick_path(void);
 #define EMU68_LIVE_RB_GUEST_OVERRIDE 0x1u         /* readback [2] bit0                    */
 #define EMU68_LIVE_RB_CACHE_OFF      0x2u         /* readback [2] bit1                    */
 #define EMU68_LIVE_RB_TEMP_DEPTH     0x4u         /* readback [2] bit2                    */
+#ifndef BIGMIG_DE25
 #define EMU68_LIVE_RB_GMMU_LEVER     0x8u
 #define EMU68_LIVE_RB_GMMU_ACTIVE    0x10u
+#endif
 #define EMU68_LIVE_ACK_TIMEOUT_MS  200u           /* the bound on the wait for the echo   */
 #define EMU68_LIVE_ACK_POLL_US     1000u          /* one ack read per millisecond         */
 
+#ifndef BIGMIG_DE25
 #define EMU68_HOSTQ_REQ_PA          (EMU68_HEALTH_PA + 0x5160u)
 #define EMU68_HOSTQ_REL_PA          (EMU68_HEALTH_PA + 0x5164u)
 #define EMU68_HOSTQ_ACK_PA          (EMU68_HEALTH_PA + 0x5D20u)
@@ -147,7 +157,11 @@ const char *emu68_default_kick_path(void);
 #define EMU68_QUIESCE_POLL_US         1000u        /* one read per millisecond                                     */
 #define EMU68_QUIESCE_LATE_MS         20u          /* after a cancel: how long to look for a park that came late    */
 #define EMU68_QUIESCE_DONE_TIMEOUT_MS 50u          /* after the release: how long to wait for QDONE (log only)      */
+#endif
 
+#ifdef BIGMIG_DE25
+#else
+#endif
 #define EMU68_FEAT2_LCNT_SHIFT     0
 #define EMU68_FEAT2_LCNT_MASK      0xFu
 #define EMU68_FEAT2_NO_BACKEDGE    0x10u
@@ -158,21 +172,37 @@ const char *emu68_default_kick_path(void);
 #define EMU68_BLTPACE_UNIT_NS      100u           /* codes 1..254 are this many ns each */
 #define EMU68_FEAT2_DTREE_ON       0x10000u
 #define EMU68_FEAT2_A3D_WAIT_EXACT 0x20000u
+#ifdef BIGMIG_DE25
+#define EMU68_FEAT2_A3D_FLIP_VSYNC 0x40000u
+#endif
+#ifndef BIGMIG_DE25
 #define EMU68_FEAT2_GUEST_MMU      0x80000u
 #define EMU68_FEAT2_LIVE_MASK      (EMU68_FEAT2_LCNT_MASK | EMU68_FEAT2_NO_BACKEDGE | (EMU68_FEAT2_BLTPACE_MASK << EMU68_FEAT2_BLTPACE_SHIFT) | EMU68_FEAT2_A3D_WAIT_EXACT | EMU68_FEAT2_GUEST_MMU)
+#else
+#define EMU68_FEAT2_LIVE_MASK      (EMU68_FEAT2_LCNT_MASK | EMU68_FEAT2_NO_BACKEDGE | (EMU68_FEAT2_BLTPACE_MASK << EMU68_FEAT2_BLTPACE_SHIFT) | EMU68_FEAT2_A3D_WAIT_EXACT)
+#endif
 #define EMU68_LIVE_RB_LCNT_OFF     20u            /* readback word [5]: the LCNT in force */
+#ifdef BIGMIG_DE25
+#else
+#endif
 void emu68_set_features(int fpu_off, int ommx_on, int cpu_model,
                         int rtg_off, int ahi_off, int jitstats_off, int chip_compat,
                         int jit_depth, int dbf_slow, int chip_slow, int ccr_scan_idx,
                         int cacr_policy, int nocache_depth_idx, int blitwait, int lcnt, int fp_resident_off,
+#ifdef BIGMIG_DE25
+                        int blt_pace_code, int inloop_off, int dtree_on, int a3d_wait_exact, int a3d_flip_vsync);
+#else
                         int blt_pace_code, int inloop_off, int dtree_on, int a3d_wait_exact, int guest_mmu);
+#endif
 uint32_t emu68_feats_word(void);
 uint32_t emu68_feats2_word(void);
 
 int  emu68_live_apply(void);
 int  emu68_live_readback(uint32_t *feat, uint32_t *flags, uint32_t *lcnt);
+#ifndef BIGMIG_DE25
 int  emu68_core1_park(void);
 void emu68_core1_release(void);
+#endif
 
 #define EMU68_A3D_STATS_PA         (EMU68_HEALTH_PA + 0x52B0u)
 #define EMU68_A3D_STATS_MAGIC      0x41334431u    /* 'A3D1' */
@@ -191,6 +221,7 @@ int  emu68_a3d_readback(emu68_a3d_live_t *out);
 int  emu68_reset_pending(void);
 void emu68_reset_arm(void);
 
+#ifndef BIGMIG_DE25   /* DE10 addresses (the DE25 wash covers the contract's regions instead) */
 #define EMU68_WASH1_PA            0x28000000u  /* image + staging + health (8 MB)   */
 #define EMU68_WASH1_LEN           0x00800000u
 #define EMU68_WASH2_PA            0x28800000u  /* m68k Fast RAM window (9 MB)       */
@@ -200,6 +231,7 @@ void emu68_reset_arm(void);
 
 #define EMU68_WASH_FULL_PA        0x28000000u
 #define EMU68_WASH_FULL_LEN       0x18000000u  /* 384 MB: the whole Emu68 carveout */
+#endif /* !BIGMIG_DE25 */
 #define EMU68_HEALTH_RUN_MASK     0xFFFF0000u
 #define EMU68_HEALTH_RUN_BE       0xB0080000u  /* prefix: JIT dispatching        */
 #define EMU68_HEALTH_GATE_WAIT_BE 0xB0070001u  /* fw parked on chipset-alive     */
@@ -235,6 +267,18 @@ void emu68_set_jit_mode(int mode);
 void emu68_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void emu68_log_next_attempt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+#ifdef BIGMIG_DE25
+/* ---- DE25 only (Ruben Aparicio (@raparici)) ----------------------------------------------------
+ * The DE10 kept its health poll private (static emu68_wait_healthy(attempt)); on the DE25 it is
+ * part of the API so a caller (or a test) can re-poll a launch the loader already released.
+ * Polls the contract's HEALTH word (big-endian) every 10 ms for at most timeout_ms, logging every
+ * stage word it sees, the park beacon if HEALTH says parked, and the tail of Emu68's log ring.
+ * Returns 0 = the JIT is dispatching (BM25_HS_DISPATCH), -1 = parked / stopped / timed out /
+ * the window could not be mapped. Does NOT stop the core on failure; emu68_load_and_start does. */
+int emu68_wait_healthy(unsigned timeout_ms);
+void emu68_watch_poll(void);
+void emu68_de25_board_info_poll(void);
+#endif
 #ifdef __cplusplus
 }
 #endif

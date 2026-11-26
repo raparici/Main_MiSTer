@@ -40,6 +40,11 @@
 #define MHI_PCM_FRAMES      (MHI_PCM_BYTES / 4u)
 #define MHI_MAP_LEN         (MHI_PCM_PHYS + MHI_PCM_BYTES - MHI_CTRL_PHYS)  // 0x30000
 #define MHI_CTRL_MAGIC_VAL  0x4D484932u       // 'MHI2'
+#ifdef BIGMIG_DE25
+#include "../../de25/include/bigmig_de25.h"
+_Static_assert(MHI_MAP_LEN == BM25_MHI_SIZE, "the contract's MHI window is the DE10's ctrl page + SRC + PCM rings");
+static volatile uint8_t *s_de25_mhi;
+#endif
 // ctrl-page offsets (all 32-bit big-endian)
 #define C_MAGIC     0x00u
 #define C_EPOCH     0x04u
@@ -442,15 +447,34 @@ static void mhi_bind(volatile uint8_t *m)
 	g_pump_played = 0;
 }
 
+#ifdef BIGMIG_DE25
+/* DE25: map the window with the AMP descriptor, once per launch. Idempotent. */
+void mhi_core0_map_de25(int amp_fd)
+{
+	if (s_de25_mhi) return;
+	void *m = mmap(NULL, BM25_MHI_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, amp_fd, (off_t)BM25_MHI_PA);
+	if (m == MAP_FAILED) {
+		printf("[mhi] DE25: cannot map the MHI window at %08X (%s) -- no MHI decoder\n", (uint32_t)BM25_MHI_PA,
+		       strerror(errno));
+		return;
+	}
+	s_de25_mhi = (volatile uint8_t *)m;
+}
+#endif
 void mhi_core0_start(void)
 {
 	if (g_running) return;
 
+#ifdef BIGMIG_DE25
+	if (!s_de25_mhi) { printf("[mhi] DE25: the MHI window is not mapped -- no MHI decoder\n"); return; }
+	void *m = (void *)s_de25_mhi;
+#else
 	int fd = open("/dev/mem", O_RDWR | O_SYNC);
 	if (fd < 0) { printf("[mhi] /dev/mem open failed\n"); return; }
 	void *m = mmap(0, MHI_MAP_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, MHI_CTRL_PHYS);
 	close(fd);
 	if (m == MAP_FAILED) { printf("[mhi] mmap failed\n"); return; }
+#endif
 
 	mhi_bind((volatile uint8_t *)m);
 
@@ -476,7 +500,9 @@ void mhi_core0_start(void)
 	pthread_attr_destroy(&attr);
 	if (rc != 0) {
 		printf("[mhi] decode thread would not start (%s)\n", strerror(rc));
+#ifndef BIGMIG_DE25
 		munmap(m, MHI_MAP_LEN);
+#endif
 		g_map = NULL;
 		return;
 	}
@@ -490,7 +516,11 @@ void mhi_core0_stop(void)
 	if (!g_running) return;
 	g_quit = 1;
 	pthread_join(g_thread, NULL);
+#ifdef BIGMIG_DE25
+	g_map = NULL;               /* the window stays mapped for the life of Main (mhi_core0_map_de25) */
+#else
 	if (g_map) { munmap((void *)g_map, MHI_MAP_LEN); g_map = NULL; }
+#endif
 	g_running = 0;
 	printf("[mhi] core#0 decode thread stopped\n");
 }

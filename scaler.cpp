@@ -27,6 +27,10 @@ const int VEC_WIDTH = 16;
 #include "offload.h"
 #include "scaler.h"
 #include "lib/imlib2/Imlib2.h"
+#ifdef MISTER_DE25
+#include <errno.h>
+#include "lib/miniz/miniz.h"
+#endif
 #include "shmem.h"
 #include "file_io.h"
 #include "menu.h"
@@ -34,14 +38,102 @@ const int VEC_WIDTH = 16;
 #ifdef PROFILING
 #include "profiling.h"
 #endif
+#ifdef MISTER_DE25
+#include "de25/de25_devmem.h"
+
+enum
+{
+	FBCFG_PHYS        = 0x20010200u,
+	FBCFG_SPAN        = 0x240u,          // up to and including the LP4B words
+	FBCFG_W_BASE      = 0x00 / 4,
+	FBCFG_W_READBACK  = 0x04 / 4,
+	FBCFG_W_ID        = 0x1C / 4,
+	FBCFG_W_LP4B_TAG  = 0x220 / 4,
+	FBCFG_W_LP4B_ADDR = 0x228 / 4
+};
+#define FBCFG_ID_VALUE    0x5CA623FBu
+#define FBCFG_LP4B_VALUE  0x4C503442u        // 'LP4B'
+#define FBCFG_SEL_BITS    7u
+#define FBCFG_SEL_SCANOUT 2u
+
+/* A short-lived view of the block: mapped (shmem_map keeps the page alignment itself), used, unmapped. */
+struct fbcfg_view
+{
+	volatile uint32_t *words;
+};
+
+static bool fbcfg_attach(fbcfg_view *v)
+{
+	v->words = (volatile uint32_t *)shmem_map(FBCFG_PHYS, FBCFG_SPAN);
+	if (!v->words) return false;
+	if (de25_reg_get(v->words, FBCFG_W_ID) == FBCFG_ID_VALUE) return true;
+	shmem_unmap((void *)v->words, FBCFG_SPAN);
+	v->words = 0;
+	return false;
+}
+
+static void fbcfg_detach(fbcfg_view *v)
+{
+	if (v->words) shmem_unmap((void *)v->words, FBCFG_SPAN);
+	v->words = 0;
+}
+
+/* One readback word through the selector: select, read, put the base back as it was. */
+static uint32_t fbcfg_readback(fbcfg_view *v, uint32_t sel)
+{
+	const uint32_t base_word = de25_reg_get(v->words, FBCFG_W_BASE) & ~FBCFG_SEL_BITS;
+	de25_reg_put(v->words, FBCFG_W_BASE, base_word | sel);
+	const uint32_t r = de25_reg_get(v->words, FBCFG_W_READBACK);
+	de25_reg_put(v->words, FBCFG_W_BASE, base_word);
+	return r;
+}
+
+/* 1 while ascal shows the framebuffer surface (the guest's RTG or Main's own Linux framebuffer: the caller tells
+   them apart with video_fb_state()); 0 otherwise, or when the core has no scan-out status word (tag != 0xB).
+   The status word: tag in bits 31:28, "ascal is putting the framebuffer surface out" in bit 24. A few bridge
+   accesses: call it when a page is drawn, not every frame. */
+int de25_scaler_fb_active(void)
+{
+	fbcfg_view v;
+	if (!fbcfg_attach(&v)) return 0;
+	const uint32_t status = fbcfg_readback(&v, FBCFG_SEL_SCANOUT);
+	fbcfg_detach(&v);
+	return ((status >> 28) == 0xBu) ? (int)((status >> 24) & 1u) : 0;
+}
+
+#define FBCFG_FALLBACK_BASE 0x9E000000u
+
+static uint32_t de25_scaler_base(void)
+{
+	uint32_t where = FBCFG_FALLBACK_BASE;
+	fbcfg_view v;
+	if (fbcfg_attach(&v))
+	{
+		const uint32_t ddr = de25_reg_get(v.words, FBCFG_W_BASE) & ~FBCFG_SEL_BITS;
+		const uint32_t lp4b = de25_reg_get(v.words, FBCFG_W_LP4B_ADDR);
+		if (de25_reg_get(v.words, FBCFG_W_LP4B_TAG) == FBCFG_LP4B_VALUE && lp4b) where = lp4b;
+		else if (ddr & 0x80000000u) where = ddr;
+		fbcfg_detach(&v);
+	}
+	return where;
+}
+#endif
 
 mister_scaler * mister_scaler_init()
 {
     mister_scaler *ms = (mister_scaler *)calloc(1, sizeof(mister_scaler));
+#ifndef MISTER_DE25
     int	 pagesize = sysconf(_SC_PAGE_SIZE);
     if (pagesize==0) pagesize=4096;
     int offset = MISTER_SCALER_BASEADDR;
     int	map_start = offset & ~(pagesize - 1);
+#else
+    // DE25: unsigned arithmetic -- the base is above INT_MAX
+    uint32_t pagesize = (uint32_t)sysconf(_SC_PAGE_SIZE);
+    if (pagesize==0) pagesize=4096;
+    uint32_t offset = de25_scaler_base();
+    uint32_t map_start = offset & ~(pagesize - 1);
+#endif
     ms->map_off = offset - map_start;
     ms->num_bytes=MISTER_SCALER_BUFFERSIZE;
     //printf("map_start = %d map_off=%d offset=%d\n",map_start,ms->map_off,offset);
@@ -58,7 +150,11 @@ mister_scaler * mister_scaler_init()
             buffer[0],buffer[1],buffer[2],buffer[3],buffer[4],buffer[5],buffer[6],buffer[7],
             buffer[8],buffer[9],buffer[10],buffer[11],buffer[12],buffer[13],buffer[14],buffer[15]);
     if (buffer[0]!=1 || buffer[1]!=1) {
+#ifndef MISTER_DE25
         printf("problem\n");
+#else
+        printf("problem: no ascal header at 0x%08X\n", offset);
+#endif
         mister_scaler_free(ms);
         return NULL;
     }
@@ -416,6 +512,7 @@ bool write_screenshot(const char *filename, const uint8_t *argb,
 static std::atomic<bool> screenshot_pending_atomic{false};
 static std::atomic<ScreenshotResult_atomic*> screenshot_result_data_atomic{nullptr};
 
+#ifndef MISTER_DE25
 static struct { const char *fmtstr; Imlib_Load_Error err_code; } err_strings[] = {
   {"file '%s' does not exist", IMLIB_LOAD_ERROR_FILE_DOES_NOT_EXIST},
   {"file '%s' is a directory", IMLIB_LOAD_ERROR_FILE_IS_DIRECTORY},
@@ -505,6 +602,96 @@ bool write_screenshot(const char *filename, const uint8_t *inbuf,
 
     return true;
 }
+#else
+/* DE25 (Ruben Aparicio @raparici): the screenshot writer without Imlib2 (lib/imlib2 is a no-op shim on
+   aarch64). Input: the ARGB32 frame built above (little-endian bytes B, G, R, A). The format follows the
+   file name's extension: ".bmp" -> BMP (24-bit, bottom-up rows padded to 4 bytes, 54-byte header), anything
+   else -> PNG (24-bit RGB, miniz's encoder). With an output size the picture is scaled nearest-neighbour. */
+static void put_le16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put_le32(uint8_t *p, uint32_t v) { put_le16(p, v); put_le16(p + 2, v >> 16); }
+
+bool write_screenshot(const char *filename, const uint8_t *inbuf,
+                      int width, int height, int output_width, int output_height)
+{
+    if (!inbuf || width <= 0 || height <= 0)
+    {
+        printf("Screenshot: no picture to save\n");
+        return false;
+    }
+
+    int out_w = width, out_h = height;
+    if (output_width > 0 && output_height > 0)
+    {
+        out_w = output_width;
+        out_h = output_height;
+    }
+
+    const char *ext = strrchr(filename, '.');
+    const bool bmp = ext && !strcasecmp(ext, ".bmp");
+
+    // RGB rows; a BMP row is padded to 4 bytes and stored B, G, R
+    const size_t row = bmp ? (((size_t)out_w * 3 + 3) & ~(size_t)3) : (size_t)out_w * 3;
+    uint8_t *rgb = (uint8_t *)calloc(1, row * (size_t)out_h);
+    if (!rgb)
+    {
+        printf("Screenshot: out of memory for %dx%d\n", out_w, out_h);
+        return false;
+    }
+
+    for (int y = 0; y < out_h; y++)
+    {
+        const int sy = (int)(((int64_t)y * height) / out_h);
+        uint8_t *d = rgb + row * (size_t)(bmp ? (out_h - 1 - y) : y);
+        for (int x = 0; x < out_w; x++)
+        {
+            const int sx = (int)(((int64_t)x * width) / out_w);
+            const uint8_t *s = inbuf + ((size_t)sy * width + sx) * 4;   // B, G, R, A
+            if (bmp) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; }
+            else     { d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; }
+            d += 3;
+        }
+    }
+
+    const char *path = getFullPath(filename);
+    bool ok = false;
+    FILE *fp = fopen(path, "wb");
+    if (!fp)
+    {
+        printf("Screenshot: cannot create %s: %s\n", path, strerror(errno));
+    }
+    else if (bmp)
+    {
+        const uint32_t data_size = (uint32_t)(row * (size_t)out_h);
+        uint8_t hdr[54] = { 'B', 'M' };
+        put_le32(hdr + 2, 54 + data_size);    // file size
+        put_le32(hdr + 10, 54);               // pixel data offset
+        put_le32(hdr + 14, 40);               // BITMAPINFOHEADER
+        put_le32(hdr + 18, (uint32_t)out_w);
+        put_le32(hdr + 22, (uint32_t)out_h);  // positive: bottom-up
+        put_le16(hdr + 26, 1);                // planes
+        put_le16(hdr + 28, 24);               // bits per pixel
+        put_le32(hdr + 34, data_size);
+        put_le32(hdr + 38, 2835);             // 72 dpi
+        put_le32(hdr + 42, 2835);
+        ok = fwrite(hdr, sizeof(hdr), 1, fp) == 1 && fwrite(rgb, data_size, 1, fp) == 1;
+        if (fclose(fp)) ok = false;
+    }
+    else
+    {
+        size_t png_size = 0;
+        void *png = tdefl_write_image_to_png_file_in_memory_ex(rgb, out_w, out_h, 3, &png_size, 6, MZ_FALSE);
+        if (!png) printf("Screenshot: PNG encoding failed\n");
+        else ok = fwrite(png, png_size, 1, fp) == 1;
+        mz_free(png);
+        if (fclose(fp)) ok = false;
+    }
+
+    free(rgb);
+    if (ok) printf("Screenshot saved: %s (%dx%d)\n", path, out_w, out_h);
+    else printf("Screenshot: writing %s failed\n", path);
+    return ok;
+}
+#endif
 
 static void save_screenshot(int do_rescale, int base_width, int base_height, int scaled_width, int scaled_height, unsigned char *outputbuf, char *filename) {
     bool success = false;

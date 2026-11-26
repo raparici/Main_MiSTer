@@ -34,9 +34,15 @@ extern const char *config_guest_req_msg[GUEST_REQ_COUNT];
 extern const char *config_a3d_wait_msg[];
 int bigmig_a3d_present(void);
 void bigmig_a3d_wait_value(char *buf, unsigned size);
+#ifdef BIGMIG_DE25
+extern const char *config_a3d_vsync_msg[];
+void bigmig_a3d_vsync_value(char *buf, unsigned size);
+#endif
+#ifndef BIGMIG_DE25
 #define GMMU_COUNT 2
 extern const char *config_gmmu_msg[];
 void bigmig_gmmu_value(char *buf, unsigned size);
+#endif
 #define LCNT_COUNT 4
 extern const char *config_lcnt_msg[];
 extern const unsigned char config_lcnt_val[];
@@ -105,6 +111,10 @@ extern const char bigmig_helptext_system[];
 extern const char bigmig_helptext_emu68[];
 extern const char bigmig_helptext_jit[];
 extern const char bigmig_helptext_3dgpu[];
+#ifdef BIGMIG_DE25
+extern const char bigmig_helptext_3dvsync[];
+extern const char bigmig_helptext_3dx2[];     /* the 3Dx2 GPU page's own ticker, and its main-page row's (BigMig-DE25 3dx2) */
+#endif
 
 int bigmig_is_cd_image(const char *name);
 

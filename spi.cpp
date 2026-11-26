@@ -192,6 +192,7 @@ void spi_write(const uint8_t *addr, uint32_t len, int wide)
 	}
 }
 
+#ifndef MISTER_DE25
 void spi_block_read(uint8_t *addr, int wide, int sz)
 {
 	if (wide) fpga_spi_fast_block_read((uint16_t*)addr, sz/2);
@@ -203,3 +204,17 @@ void spi_block_write(const uint8_t *addr, int wide, int sz)
 	if (wide) fpga_spi_fast_block_write((const uint16_t*)addr, sz/2);
 	else fpga_spi_fast_block_write_8(addr, sz);
 }
+#else
+/* DE25 (Ruben Aparicio @raparici): sector I/O both ways (and the c64's GCR) on the acknowledged word
+   transfer. The DE25 gateware has no write handshake for the unacknowledged block functions, and a dropped or
+   doubled word on a sector read-back corrupts files on the SD card. Slower, correct. */
+void spi_block_read(uint8_t *addr, int wide, int sz)
+{
+	spi_read(addr, sz, wide);
+}
+
+void spi_block_write(const uint8_t *addr, int wide, int sz)
+{
+	spi_write(addr, sz, wide);
+}
+#endif

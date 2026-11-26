@@ -26,6 +26,49 @@
 #include "../../ide_cdrom.h"
 #include "bigmig_container.h"
 
+#ifdef BIGMIG_DE25
+#include <fcntl.h>
+#include <sys/mman.h>
+#include "../../de25/include/bigmig_de25.h"
+#include "de25/bm25_affinity.h"
+#include "de25/bm25_doorbell.h"
+#define HDFBOX_DDR_BASE   ((uint32_t)BM25_HDFBOX_PA)
+#define HDFBOX_SIZE       ((uint32_t)BM25_HDFBOX_SIZE)
+#define HDFBOX_MAGIC      BM25_HDFBOX_MAGIC
+#define FASTRAM_Z2_PHYS   ((uint32_t)BM25_FAST_Z3B_PA)    /* the SECOND Z3 card's backing (see above) */
+#define FASTRAM_Z2_SIZE   ((uint32_t)BM25_FAST_Z3B_SIZE)
+#define FASTRAM_Z3_PHYS   ((uint32_t)BM25_FAST_Z3_PA)
+#define FASTRAM_Z3_SIZE   ((uint32_t)BM25_FAST_Z3_SIZE)
+#define ZZ9000_VRAM_PHYS        ((uint32_t)BM25_ZZ9000_VRAM_PA)     /* board offset 0 (contract 1.3) */
+#define ZZ9000_BACKING_BYTES    ((uint32_t)BM25_ZZ9000_VRAM_SIZE)   /* 64 MB, every byte real        */
+#define ZZ9000_REGPAGE_BYTES    0x00010000u   /* the register page at board offset 0: not memory   */
+#define ZZ9000_VRAM_DMA_PHYS    (ZZ9000_VRAM_PHYS + ZZ9000_REGPAGE_BYTES)
+#define ZZ9000_VRAM_DMA_END     (ZZ9000_VRAM_PHYS + ZZ9000_BACKING_BYTES)
+#define ZZ9000_VRAM_DMA_SIZE    (ZZ9000_VRAM_DMA_END - ZZ9000_VRAM_DMA_PHYS)
+
+/* The module takes one opener at a time, and the one calling us is the loader, right before it
+ * launches Emu68 with the device open (emu68_loader_de25.cpp): it lends us its descriptor.  The
+ * mappings outlive it. */
+static int s_amp_fd = -1;
+
+static void *de25_map(uint32_t pa, uint32_t len)
+{
+	if (s_amp_fd < 0) return NULL;
+	void *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, s_amp_fd, (off_t)pa);
+	return m == MAP_FAILED ? NULL : m;
+}
+#define shmem_map(pa, len) de25_map((pa), (len))
+
+static void bigmighd_doorbell_de25(int amp_fd);   /* defined beside the waiter it registers */
+
+void bigmighd_start_de25(int amp_fd)
+{
+	s_amp_fd = amp_fd;
+	bigmighd_start();
+	s_amp_fd = -1;
+	bigmighd_doorbell_de25(amp_fd);
+}
+#else
 /* Must match Emu68-A9 src/pistorm/amiga_memmap.h - the firmware owns these addresses. */
 #define HDFBOX_DDR_BASE   0x27FF2000u
 #define HDFBOX_SIZE       0x1000u
@@ -42,6 +85,7 @@
 #define ZZ9000_VRAM_DMA_PHYS    (ZZ9000_VRAM_PHYS + ZZ9000_REGPAGE_BYTES)
 #define ZZ9000_VRAM_DMA_END     (ZZ9000_VRAM_PHYS + ZZ9000_BACKING_BYTES)
 #define ZZ9000_VRAM_DMA_SIZE    (ZZ9000_VRAM_DMA_END - ZZ9000_VRAM_DMA_PHYS)
+#endif
 
 /* hb_Command */
 #define HDFCMD_IDENTIFY   0
@@ -500,6 +544,14 @@ static char          s_open_path[HDF_MAX_UNITS][1024];
 static volatile uint32_t s_open_gen = 0;
 static struct bigmig_waiter s_wake_hd;
 
+#ifdef BIGMIG_DE25
+static void bigmighd_doorbell_de25(int amp_fd)
+{
+	if (!s_running) return;   /* no thread: nothing to wake */
+	/* The thread makes the eventfd itself, moments after it starts: wait for it (bm25_doorbell.h). */
+	bm25_doorbell_register(amp_fd, BM25_SPI_DB_HD, bm25_doorbell_wait_fd(&s_wake_hd.rfd, 2000), "bigmigHD");
+}
+#endif
 void bigmighd_request_open(int slot, const char *path)
 {
 	if (slot < 0 || slot >= HDF_MAX_UNITS) return;
@@ -637,6 +689,15 @@ static void *service_thread(void *)
 		}
 
 		s_wake_hd.sleeps++;
+#ifdef BIGMIG_DE25
+		if (BW_LD(bigmig_wake.hotwait) && s_wake_hd.rfd >= 0)
+		{
+			bigmig_waiter_seen(&s_wake_hd, 0, be32(last_seq));
+			bigmig_waiter_seen(&s_wake_hd, 1, open_gen);
+			bigmig_waiter_hotwait(&s_wake_hd, bigmig_idle_sleep_ns(bigmig_mono_ns() - last_ns));
+			continue;
+		}
+#endif
 		struct timespec ts = { 0, (long)bigmig_idle_sleep_ns(bigmig_mono_ns() - last_ns) };
 		nanosleep(&ts, NULL);
 	}
@@ -665,8 +726,15 @@ void bigmighd_start(void)
 	s_z2 = (uint8_t *)shmem_map(FASTRAM_Z2_PHYS, FASTRAM_Z2_SIZE);
 	s_z3 = (uint8_t *)shmem_map(FASTRAM_Z3_PHYS, FASTRAM_Z3_SIZE);
 	if (!s_z3) { printf("[bigmigHD] cannot map the guest's Z3 Fast RAM — service not started\n"); return; }
+#ifdef BIGMIG_DE25
+#else
+#endif
 	s_vram = (uint8_t *)shmem_map(ZZ9000_VRAM_DMA_PHYS, ZZ9000_VRAM_DMA_SIZE);
 	if (!s_vram) printf("[bigmigHD] cannot map the ZZ9000 VRAM -- VRAM buffers will be refused (the driver bounces them)\n");
+#ifdef BIGMIG_DE25
+	else printf("[bigmigHD] ZZ9000 VRAM %08x-%08x mapped: transfers to and from VRAM are served directly\n",
+	            ZZ9000_VRAM_DMA_PHYS, ZZ9000_VRAM_DMA_END - 1u);
+#endif
 
 	bigmig_wake_load();
 	{
@@ -680,10 +748,14 @@ void bigmighd_start(void)
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 
+#ifndef BIGMIG_DE25
 	cpu_set_t set;
 	CPU_ZERO(&set);
 	CPU_SET(0, &set);
 	pthread_attr_setaffinity_np(&attr, sizeof(set), &set);
+#else
+	bm25_attr_a55(&attr);
+#endif
 
 	struct sched_param sp;
 	memset(&sp, 0, sizeof(sp));
@@ -714,7 +786,11 @@ void bigmighd_start(void)
 	}
 	else
 	{
+#ifdef BIGMIG_DE25
+		printf("[bigmigHD] service thread up: SCHED_FIFO(39), mailbox %08x\n", HDFBOX_DDR_BASE);
+#else
 		printf("[bigmigHD] service thread up: SCHED_FIFO(39), core #0\n");
+#endif
 	}
 
 	pthread_attr_destroy(&attr);

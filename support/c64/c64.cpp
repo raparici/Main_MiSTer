@@ -428,6 +428,7 @@ int c64_openGCR(const char *path, fileTYPE *f, int idx)
 		// - no desync between C64/C1541 while reading/writing
 		//
 		// phys_addr = 0x30000000 (ARM) <=> 29'h06000000 (FPGA)
+#ifndef MISTER_DE25
 		uint32_t phys_addr = 0x30000000 + ((idx & 1) * 0x200000);
 		void* ddram = shmem_map(phys_addr, f->size);
 		if (ddram)
@@ -436,6 +437,11 @@ int c64_openGCR(const char *path, fileTYPE *f, int idx)
 			FileLoad(path, ddram, f->size);
 			shmem_unmap(ddram, f->size);
 		}
+#else
+		/* DE25 (Ruben Aparicio @raparici): 0x30000000 is fabric space on this board, and no DE25 core defines
+		   a DDR window for the G64 image: the track data is served through hps_io instead. */
+		printf("DE25: no direct G64 load to DDR (%s): tracks are served through hps_io\n", path);
+#endif
 
 		return G64_SUPPORT_GCR | G64_SUPPORT_MFM | (gcr_info[idx].tracks > 84 ? G64_SUPPORT_DS : 0);
 	}
@@ -455,9 +461,14 @@ int c64_openGCR(const char *path, fileTYPE *f, int idx)
 
 		// Convert D64/D71 image to synthesized G64/G71 image in DDR3 Ram
 		// Parallel to hps_io functionality -> fully backwards compatible
+#ifndef MISTER_DE25
 		uint32_t phys_addr = 0x30000000 + ((idx & 1) * 0x200000);
 		uint32_t map_size = 0x200000; // 2MB is enough for a synthesized G71
 		c64_synthesize_g64_image(idx, phys_addr, map_size);
+#else
+		// DE25: as above, no synthesized G64 image in DDR
+		printf("DE25: no D64/D71 -> G64 synthesis in DDR: tracks are served through hps_io\n");
+#endif
 
 		return G64_SUPPORT_GCR | (gcr_info[idx].tracks > 42 ? G64_SUPPORT_DS : 0);
 	}

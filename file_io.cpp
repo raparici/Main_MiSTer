@@ -696,7 +696,26 @@ int FileReadAdv(fileTYPE *file, void *pBuffer, int length, int failres)
 
 	if (file->filp)
 	{
+#ifndef MISTER_DE25
 		ret = fread(pBuffer, 1, length, file->filp);
+#else
+		/* DE25 (Ruben Aparicio @raparici): a transient read error (the stream's error flag set on a short
+		   read) is retried up to 4 times from where the data stopped, each retry and a recovery logged. A short
+		   read at end of file keeps upstream's silent-short semantics, and EISDIR (an empty hardfile slot opened
+		   as a directory) is not retried. Then upstream's error report, as it is. */
+		const off_t start = ftello(file->filp);
+		ret = fread(pBuffer, 1, length, file->filp);
+		int retries = 0;
+		while (ret != length && ferror(file->filp) && errno != EISDIR && start >= 0 && retries < 4)
+		{
+			retries++;
+			printf("FileReadAdv: read error after %zd of %d bytes (%s) -- retry %d of 4\n", ret, length, strerror(errno), retries);
+			clearerr(file->filp);
+			if (fseeko(file->filp, start + ret, SEEK_SET)) break;
+			ret += fread((uint8_t *)pBuffer + ret, 1, length - ret, file->filp);
+		}
+		if (retries && !ferror(file->filp)) printf("FileReadAdv: recovered after %d retr%s (%zd of %d bytes)\n", retries, retries > 1 ? "ies" : "y", ret, length);
+#endif
 		if (ret != length && ferror(file->filp))
 		{
 			printf("FileReadAdv error: read %zd of %d bytes (%s).\n", ret, length, strerror(errno));
@@ -1771,7 +1790,11 @@ int ScanDirectory(char* path, int mode, const char *extension, int options, cons
 							isZip = 1;
 							found = 1;
 						}
+#ifdef MISTER_DE25
+						if (!found && (is_minimig() || is_bigmig()) && !memcmp(extension, "HDF", 3))   // BigMig too: is_minimig() answers FALSE for BigMig, and Gayle serves BigMig's disks, so its CD .iso belongs in the HDF browser too
+#else
 						if (!found && (is_minimig() || is_bigmig()) && !memcmp(extension, "HDF", 3))   /* BigMig */
+#endif
 						{
 							found = !strcasecmp(de->d_name + strlen(de->d_name) - 4, ".iso");
 						}

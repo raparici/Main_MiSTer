@@ -147,6 +147,17 @@ static const ini_var_t ini_vars[] =
 	{ "HDMI_OFF", (void*)(&(cfg.hdmi_off)), UINT16, 0, 1440 },
 	{ "KEYBOARD_AS_JOYSTICK", (void*)(cfg.keyboard_as_joystick), HEX32ARR, 0, 0xFFFFFFFF },
 	{ "SANITY_CHECK", (void *)(&(cfg.sanity_check)), UINT8, 0, 1 },
+#ifdef MISTER_DE25
+	{ "BIGMIG_DTB", (void*)(&(cfg.bigmig_dtb)), STRING, 0, sizeof(cfg.bigmig_dtb) - 1 },   // support/bigmig/ (DE25)
+	{ "FAN_MODE", (void*)(&(cfg.fan_mode)), UINT8, 0, 2 },                       // DE25 (de25/de25_fan.cpp)
+	{ "FAN_CONTROL", (void*)(&(cfg.fan_control)), UINT8, 0, 2 },
+	{ "FAN_MIN_DUTY", (void*)(&(cfg.fan_min_duty)), UINT8, 20, 100 },
+	{ "FAN_TEMP_LOW", (void*)(&(cfg.fan_temp_low)), UINT8, 30, 85 },
+	{ "FAN_TEMP_FULL", (void*)(&(cfg.fan_temp_full)), UINT8, 35, 90 },
+	{ "FAN_FIXED_DUTY", (void*)(&(cfg.fan_fixed_duty)), UINT8, 20, 100 },
+	{ "FAN_ALARM_TEMP", (void*)(&(cfg.fan_alarm_temp)), UINT8, 60, 95 },
+	{ "FAN_UNMANAGED_DUTY", (void*)(&(cfg.fan_unmanaged_duty)), UINT8, 30, 100 },
+#endif
 };
 
 static const int nvars = (int)(sizeof(ini_vars) / sizeof(ini_var_t));
@@ -616,6 +627,15 @@ void cfg_parse()
 	cfg_error_count = 0;
 	strcpy(cfg.autofire_rates, "10,15,30");
 	strcpy(cfg.screenshot_image_format, "png");
+#ifdef MISTER_DE25
+	cfg.fan_mode = 1;
+	cfg.fan_min_duty = 30;
+	cfg.fan_temp_low = 50;
+	cfg.fan_temp_full = 75;
+	cfg.fan_fixed_duty = 100;
+	cfg.fan_alarm_temp = 90;
+	cfg.fan_unmanaged_duty = 100;
+#endif
 
 	ini_parse(altcfg(), video_get_core_mode_name(1));
 	if (has_video_sections && !using_video_section)

@@ -33,3 +33,9 @@
 	MENU_BIGMIG_UPDATE_RUN2,     /* waitpid + restore the OSD                          */
 	MENU_BIGMIG_JIT1,            /* the JIT Settings page                              */
 	MENU_BIGMIG_JIT2,            /* its input handler (must follow JIT1)               */
+#ifdef BIGMIG_DE25
+#endif
+#ifdef BIGMIG_DE25
+	MENU_BIGMIG_3DX2_1,          /* the 3Dx2 GPU page                                  */
+	MENU_BIGMIG_3DX2_2,          /* its input handler (must follow 3DX2_1)             */
+#endif

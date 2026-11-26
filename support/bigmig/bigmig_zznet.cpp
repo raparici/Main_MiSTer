@@ -18,6 +18,12 @@
 #include "bigmig_zznet.h"
 #include "bigmig_zznet_mode.h"
 #include "../../hardware.h"   // GetTimer / CheckTimer: the guest-MAC settle window
+#ifdef BIGMIG_DE25
+#include <errno.h>
+#include "bigmig_config.h"
+#include "../../de25/include/bigmig_de25.h"
+static volatile uint8_t *s_de25_rings;
+#endif
 
 extern int  ethernet_open(const char *iface, int promiscuous);
 extern void ethernet_send(const uint8_t *frame, int len);
@@ -50,6 +56,11 @@ extern void ethernet_dhcpcd_deny(const char *iface);
 #define C_MAINUP 0x14u
 #define C_MAC    0x18u
 #define ZZNET_MAGIC 0x424D4E45u   // 'BMNE'
+#ifdef BIGMIG_DE25
+#undef ZZNET_RINGS_PHYS
+#define ZZNET_RINGS_PHYS ((uint32_t)BM25_ZZNET_PA)
+static_assert(ZZNET_MAP_LEN == BM25_ZZNET_SIZE, "the contract's ring window is the DE10's ring pair + ctrl page");
+#endif
 
 static volatile uint8_t *g_map;   // mmap base (ZZNET_RINGS_PHYS)
 static int   g_eth_up;
@@ -111,6 +122,7 @@ static void zz_link_open(const uint8_t *mac)
 	case BIGMIG_ZZNET_ETH0:
 		g_eth_up = (ethernet_open("eth0", 1) != 0);
 		if (g_eth_up) ethernet_offload_off("eth0");
+#ifndef BIGMIG_DE25
 		if (g_eth_up) {
 			int s = socket(AF_INET, SOCK_DGRAM, 0);
 			if (s >= 0) {
@@ -124,6 +136,8 @@ static void zz_link_open(const uint8_t *mac)
 				close(s);
 			}
 		}
+#else
+#endif
 		if (g_eth_up && mac_nonzero(mac)) ethernet_set_mac_filter(mac);
 		break;
 
@@ -207,12 +221,17 @@ void bigmig_zznet_start(void)
 		}
 		return;
 	}
+#ifdef BIGMIG_DE25
+	if (!s_de25_rings) { printf("[zznet] start: the rings are mapped at the launch -- the bridge starts then\n"); return; }
+	g_map = s_de25_rings;
+#else
 	int fd = open("/dev/mem", O_RDWR | O_SYNC);
 	if (fd < 0) { printf("[zznet] /dev/mem open failed\n"); return; }
 	void *m = mmap(0, ZZNET_MAP_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, ZZNET_RINGS_PHYS);
 	close(fd);
 	if (m == MAP_FAILED) { printf("[zznet] mmap failed\n"); return; }
 	g_map = (volatile uint8_t *)m;
+#endif
 	g_mode = mode;
 	g_cand_timer = 0;
 	memset(g_link_mac, 0, 6);
@@ -282,7 +301,11 @@ void bigmig_zznet_stop(void)
 
 	zz_link_close();
 
+#ifdef BIGMIG_DE25
+	g_map = NULL;                         // the launch's mapping stays (mapped once per launch, from the loader's descriptor)
+#else
 	if (g_map) { munmap((void *)g_map, ZZNET_MAP_LEN); g_map = NULL; }
+#endif
 
 	g_hb = 0;
 	g_mode = BIGMIG_ZZNET_OFF;
@@ -298,3 +321,23 @@ void bigmig_zznet_set_mode(int mode)
 	bigmig_config.zznet_on = (unsigned char)mode;
 	if (mode != BIGMIG_ZZNET_OFF) bigmig_zznet_start();
 }
+#ifdef BIGMIG_DE25
+
+/* DE25: map the rings with the loader's descriptor, then start the DE10's
+ * bridge when the OSD row says so -- at core identify, bigmig_user_io.inc's start found nothing mapped yet.
+ * Idempotent: a relaunch finds the rings mapped and the bridge up. */
+void bigmig_zznet_start_de25(int amp_fd)
+{
+	if (!s_de25_rings)
+	{
+		void *m = mmap(NULL, BM25_ZZNET_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, amp_fd, (off_t)BM25_ZZNET_PA);
+		if (m == MAP_FAILED)
+		{
+			printf("[zznet] DE25: cannot map the rings at %08X (%s) -- no Ethernet\n", (uint32_t)BM25_ZZNET_PA, strerror(errno));
+			return;
+		}
+		s_de25_rings = (volatile uint8_t *)m;
+	}
+	if (bigmig_config.zznet_on) bigmig_zznet_start();
+}
+#endif

@@ -26,6 +26,11 @@
 #define BIGMIG_CPU_EMU68        0x40
 #define BIGMIG_CPU_EMU68_LEGACY 0x20
 
+#ifdef BIGMIG_DE25
+#define BIGMIG_EMU68_NAME "Emu68-64"
+#define BIGMIG_FAST_TOTAL_MSG "320M"
+
+#endif
 extern const char *bigmig_memory_chip_msg[];
 extern const char *bigmig_memory_slow_msg[];
 extern const char *bigmig_memory_fast_msg[];
@@ -47,7 +52,11 @@ typedef struct
 } bigmig_hardfileTYPE;
 
 #define BIGMIG_CFG_ID       "BIGMIGC1"   /* 8 bytes, no NUL - deliberately NOT "MNMGCFG0" */
+#ifdef BIGMIG_DE25
+#define BIGMIG_CFG_VERSION 15
+#else
 #define BIGMIG_CFG_VERSION 16
+#endif
 
 typedef struct
 {
@@ -97,9 +106,17 @@ typedef struct
 	unsigned char     inloop_off;
 	unsigned char     dtree_on;
 	unsigned char     a3d_wait_exact;
+#ifdef BIGMIG_DE25
+	unsigned char     a3d_flip_vsync;
+#else
 	unsigned char     a3d_flip_vsync;
 	unsigned char     guest_mmu;
+#endif
+#ifdef BIGMIG_DE25
+	unsigned char     tail_pad[2];
+#else
 	unsigned char     tail_pad[1];
+#endif
 } bigmig_configTYPE;
 
 extern bigmig_configTYPE bigmig_config;

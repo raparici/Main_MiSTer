@@ -898,6 +898,18 @@ static int process_request(void *reqres_buffer)
 
 void minimig_share_poll()
 {
+#ifdef MISTER_DE25
+	/* DE25 (Ruben Aparicio @raparici): the stock Minimig's Share window is the DE10's 0x27FF4000, which is
+	   lightweight-bridge / fabric space on this board: never mapped, never polled. (BigMig's Share is
+	   support/bigmig/'s own, on the BigMig-DE25 contract's window.) */
+	static int said = 0;
+	if (!said)
+	{
+		said = 1;
+		printf("DE25: the Minimig Share (window 0x%X) is not available on this board\n", (uint32_t)SHMEM_ADDR);
+	}
+	return;
+#endif
 	if (!shmem)
 	{
 		shmem = (uint8_t *)shmem_map(SHMEM_ADDR, SHMEM_SIZE);
