@@ -1273,6 +1273,10 @@ static int emu68_start_attempt(const char *img_path, const char *kick_path, off_
 
 	if (emu68_zero_phys(fd, EMU68_HEALTH_PA, 4) < 0)
 		emu68_log("WARNING: health-word zero failed — the health poll may misread stale values");
+#ifndef BIGMIG_DE25
+	if (emu68_zero_phys(fd, EMU68_BMAP_PA, 4) < 0)
+		emu68_log("WARNING: board-map zero failed — the Share / bigmigHD may read an earlier launch's board map");
+#endif
 
 	volatile uint8_t *sys = emu68_map_phys(fd, EMU68_SYSMGR_BASE, EMU68_PAGE);
 	volatile uint8_t *rst = emu68_map_phys(fd, EMU68_RSTMGR_BASE, EMU68_PAGE);

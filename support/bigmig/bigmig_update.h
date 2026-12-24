@@ -40,6 +40,10 @@ struct bigmig_update_info
 	char channel[16];
 	char reason[256];
 	int  changes;
+#ifndef BIGMIG_DE25
+	int  map_ask;
+	char map_min[8];         /* the Share handler the new map needs ("1.6"), for the page; "" = not said */
+#endif
 };
 
 #define BIGMIG_UPDATE_WRAP_COLS  28

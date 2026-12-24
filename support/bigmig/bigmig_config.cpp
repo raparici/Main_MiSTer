@@ -969,6 +969,9 @@ static void ApplyConfiguration(char reloadkickstart)
 			else
 			{
 				emu68_set_jit_mode(bigmig_jitcache_fw_mode(bigmig_config.jit_cache_off));
+#ifndef BIGMIG_DE25
+				if (bigmig_turbo_blit_on(bigmig_get_extcfg())) InfoQueued("Turbo Blitter ON", 4000);
+#endif
 			}
 
 			bigmig_host_speed_boot_survived();
@@ -1327,6 +1330,9 @@ void bigmig_ConfigAutofire(unsigned char autofire, unsigned char mask)
 void bigmig_set_extcfg(unsigned int ext_cfg)
 {
 	bigmig_config.ext_cfg = ext_cfg;
+#ifndef BIGMIG_DE25
+	ext_cfg ^= BIGMIG_EXTCFG_TURBO_BLIT;
+#endif
 
 	spi_uio_cmd_cont(UIO_SET_STATUS2);
 	spi32_w(0);

@@ -7,7 +7,7 @@
 set -u
 set -o pipefail
 
-UPDATER_VERSION="1.2.1"
+UPDATER_VERSION="1.7.1"
 UPDATER_PROTO=1
 
 FAT="${BIGMIG_FAT:-/media/fat}"
@@ -18,25 +18,35 @@ STAMP="${BIGMIG_STAMP:-$FAT/config/bigmig.version}"
 CHANNEL_DEFAULT="stable"
 BASE_URL="${BIGMIG_BASE_URL:-https://raw.githubusercontent.com/raparici/BigMig-Emu68A9/main/updates}"
 MANIFEST_FILE="${BIGMIG_MANIFEST_FILE:-}"
+AMIX_MANIFEST_FILE="${BIGMIG_AMIX_MANIFEST_FILE:-}"
+SELF_UPDATE="${BIGMIG_SELF_UPDATE:-1}"
+SELF_MANIFEST_FILE="${BIGMIG_SELF_MANIFEST_FILE:-}"
 CURL_OPTS="${BIGMIG_CURL_OPTS:--fsSL --connect-timeout 15 --max-time 300}"
 BACKUP_KEEP=2
 GUEST_ROOT="$FAT/games/Amiga"
 TXT_ANSWER="${BIGMIG_TXT_REPLACE:-}"
 TXT_TIMEOUT="${BIGMIG_TXT_TIMEOUT:-60}"   # seconds the console question waits; then: keep yours
 INI_ANSWER="${BIGMIG_INI_REPLACE:-}"
+MAP_CONFIRM="${BIGMIG_MAP_CONFIRM:-}"
+SHARE_RECORD="$FAT/linux/bigmig/sharehandler"
+RUNMAP="${BIGMIG_RUNMAP:-/tmp/bigmig_fwmap}"
 FRESH_CORE_DIR="$FAT/_Computer"
 SCRIPT_HOME="$FAT/Scripts/bigmig_update.sh"
 SELF_INSTALL="${BIGMIG_SELF_INSTALL:-1}"
 SELF_PATH="$0"
+ORIG_ARGS=("$@")          # 1.7.0: the run is repeated with them after a self-update
 ALLOW_FRESH=0; ALLOW_MULTI=0; FRESH_CORE=0; RBF_EXTRA=""
 CONSOLE=0; MANIFEST_LOADED=0
 MENU_NOTTY="${BIGMIG_MENU_NOTTY:-0}"; AUTO=0
 
-SCHEMA_MAX=2
+SCHEMA_MAX=3
 ROLES_OK=" main core firmware guest "
 
-TMP=""; LOCK_OWNED=0; LOCK_DIR="$FAT/.bigmig_update.lock"
-cleanup() { [ -n "$TMP" ] && rm -rf "$TMP"; [ "$LOCK_OWNED" = 1 ] && rm -rf "$LOCK_DIR"; }
+TMP=""; LOCK_OWNED=0; LOCK_DIR="$FAT/.bigmig_update.lock"; GUEST_PART=""; AMIX_WORK=""; BAR_PID=""
+cleanup() { [ -n "$BAR_PID" ] && kill "$BAR_PID" 2>/dev/null
+            [ -n "$TMP" ] && rm -rf "$TMP"; [ -n "$GUEST_PART" ] && rm -f "$GUEST_PART"
+            [ -n "$AMIX_WORK" ] && rm -rf "$AMIX_WORK"
+            [ "$LOCK_OWNED" = 1 ] && rm -rf "$LOCK_DIR"; }
 trap cleanup EXIT
 
 say()  { printf '%s\n' "$*"; }
@@ -44,6 +54,7 @@ warn() { printf '⚠ %s\n' "$*" >&2; }
 
 STATUS="error"; REASON="not run"; INSTALLED=""; LATEST=""; CODE=2; CHANGES=""
 result_write() {
+	[ "${AMIX_SUB:-0}" = 1 ] && return 0   # 1.5.1: the console's AMIX make never touches the result file
 	local d; d=$(dirname "$RESULT"); [ -d "$d" ] || mkdir -p "$d" 2>/dev/null
 	{
 		printf 'proto=%s\n'          "$UPDATER_PROTO"
@@ -54,10 +65,14 @@ result_write() {
 		printf 'channel=%s\n'        "${CHANNEL:-$CHANNEL_DEFAULT}"
 		printf 'reason=%s\n'         "$REASON"
 		printf 'changes=%s\n'        "$CHANGES"
+		printf 'map_gate=%s\n'       "${MAP_GATE:-}"
+		printf 'map_min=%s\n'        "${MAP_MIN:-}"
 	} > "$RESULT.part" 2>/dev/null && mv -f "$RESULT.part" "$RESULT" 2>/dev/null
 }
 die() { STATUS="error"; REASON="$1"; CODE=2; result_write; printf '⛔ %s\n' "$1" >&2
-	[ "$CONSOLE" = 1 ] && printf 'BigMig: FAILED - %s\n' "$1"; exit 2; }
+	if [ "${AMIX_SUB:-0}" = 1 ]; then printf 'AMIX disk: FAILED - %s\n' "$1"
+	elif [ "$CONSOLE" = 1 ] || [ "${AMIX_MODE:-0}" = 1 ]; then printf 'BigMig: FAILED - %s\n' "$1"; fi
+	exit 2; }
 
 # ══ 0 . preflight ════════════════════════════════════════════════════════════════════════════
 need_tool() { command -v "$1" >/dev/null 2>&1 || die "$1 not found on this card"; }
@@ -81,6 +96,7 @@ preflight() {
 	case "$TXT_ANSWER" in ''|yes|no) : ;; *) die "BIGMIG_TXT_REPLACE must be yes or no" ;; esac
 	case "$INI_ANSWER" in ''|yes|no) : ;; *) die "BIGMIG_INI_REPLACE must be yes or no" ;; esac
 	case "$TXT_TIMEOUT" in ''|*[!0-9]*) die "BIGMIG_TXT_TIMEOUT must be seconds" ;; esac
+	case "$MAP_CONFIRM" in ''|a|b|c|d|cancel) : ;; *) die "BIGMIG_MAP_CONFIRM must be a, b, c, d or cancel" ;; esac
 }
 
 FLATTEN_PY='
@@ -88,7 +104,9 @@ import json, sys, re
 ALLOWED_TOP  = {"schema","channel","generated","release","set","artifacts","known_hashes","signature"}
 ALLOWED_REL  = {"tag","notes","min_updater"}
 ALLOWED_ART  = {"role","file","install","sha256","size","url","version","running_binary",
-                "requires","sidecar","supersedes_glob"}
+                "requires","sidecar","supersedes_glob",
+                # 1.3.0 (schema 3): the firmware`s memory map and the Share handler it needs
+                "map","share_handler_min"}
 ALLOWED_SIDE = {"file","sha256","size","url","overwrite"}
 ALLOWED_KH   = {"role","tags","version"}
 KH_ROLES     = {"main","core","firmware","sidecar","guest"}
@@ -194,6 +212,7 @@ manifest_load() {
 			sleep 5
 		done
 	fi
+	self_update
 	[ -s "$raw" ] || die "the manifest came back empty"
 	command -v python3 >/dev/null 2>&1 || die "python3 not found on this card"
 	FLAT="$TMP/manifest.flat"
@@ -232,6 +251,7 @@ manifest_validate() {
 			nguest=$((nguest+1))
 			guest_validate "$name"
 		fi
+		map_validate "$name" "$role" "$sch"
 		inst=$(mf "artifact.$name.install")
 		dest_validate "$role" "$inst" || exit 2
 		case "$(mfd "artifact.$name.url" "")" in https://?*) : ;; *) die "artifact $name: url is not https://" ;; esac
@@ -248,6 +268,35 @@ manifest_validate() {
 		fi
 	done
 	[ "$nguest" -le 1 ] || die "more than one guest HDF"
+	local lowmap=0 hasg=0 n
+	for n in $(mf set); do
+		[ "$(mfd "artifact.$n.map" "")" = cpuram-low ] && lowmap=1
+		[ "$(mfd "artifact.$n.role" "")" = guest ] && hasg=1
+	done
+	[ "$lowmap" = 0 ] || [ "$hasg" = 1 ] || die "the CPU RAM map needs the guest HDF in the set"
+	return 0
+}
+
+map_validate() {
+	local name="$1" role="$2" sch="$3" m="" smin="" has=0
+	if mf "artifact.$name.map" >/dev/null 2>&1; then has=1; m=$(mf "artifact.$name.map"); fi
+	if mf "artifact.$name.share_handler_min" >/dev/null 2>&1; then has=1; smin=$(mf "artifact.$name.share_handler_min"); fi
+	[ "$has" = 1 ] || return 0
+	[ "$sch" -ge 3 ] || die "a memory map needs schema 3"
+	[ "$role" = firmware ] || die "only the firmware has a memory map"
+	case "$m" in
+		z2-8m|cpuram-low) : ;;
+		*) die "unknown memory map '$m' in the manifest" ;;
+	esac
+	if [ -n "$smin" ]; then
+		case "$smin" in
+			*[!0123456789.]*|.*|*.|*..*|*.*.*) die "bad share_handler_min '$smin'" ;;
+			*.*) : ;;
+			*) die "bad share_handler_min '$smin'" ;;
+		esac
+	fi
+	[ "$m" = cpuram-low ] && [ -z "$smin" ] && die "the CPU RAM map needs share_handler_min"
+	return 0
 }
 
 guest_validate() {
@@ -262,6 +311,23 @@ guest_validate() {
 guest_name_ok() {   # BigMig_Guest_<something>.hdf, from [A-Za-z0-9._-] only, no "..", no "/"
 	case "$1" in
 		BigMig_Guest_?*.hdf) : ;;
+		*) return 1 ;;
+	esac
+	case "$1" in
+		*/*|*..*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) return 1 ;;
+	esac
+	return 0
+}
+
+amix_ver_ok() {   # 1-15 characters of digits and single dots, not starting or ending with a dot
+	case "$1" in
+		''|*[!0123456789.]*|.*|*.|*..*) return 1 ;;
+	esac
+	[ "${#1}" -le 15 ]
+}
+amix_name_ok() {   # AMIX-BigMig-<version>.hdf or AMIX-BigMig-<version>-<2..99>.hdf, spelled-out characters
+	case "$1" in
+		AMIX-BigMig-?*.hdf) : ;;
 		*) return 1 ;;
 	esac
 	case "$1" in
@@ -327,6 +393,23 @@ dest_allow() {
 			case "/$rel" in
 				*/../*|*/./*) die "REFUSED: a guest HDF path may not climb" ;;
 			esac
+			return 0 ;;
+		AMIX-BigMig-*.hdf)
+			# 1.5.0: the AMIX disk --make-amix made: the guest HDF's two places, under the same rules.
+			amix_name_ok "$base" || die "REFUSED: '$base' is not an AMIX disk name"
+			local arel="${path#"$GUEST_ROOT"/}"
+			[ "$arel" != "$path" ] || die "REFUSED: the AMIX disk goes under games/Amiga only"
+			case "$arel" in
+				*/*/*) die "REFUSED: the AMIX disk goes at most one folder below games/Amiga" ;;
+			esac
+			case "/$arel" in
+				*/../*|*/./*) die "REFUSED: an AMIX disk path may not climb" ;;
+			esac
+			return 0 ;;
+		bigmig[1-9].cfg)
+			# 1.6.0: the AMIX disk's own saved configuration: a NEW slot, never one that exists (the user's)
+			[ "$path" = "$FAT/config/$base" ] || die "REFUSED: a configuration goes under config/ only"
+			if [ -e "$path" ] || [ -L "$path" ]; then die "REFUSED: $base exists, and it is yours"; fi
 			return 0 ;;
 		BigMig*.rbf|BigMig*.txt) return 0 ;;
 	esac
@@ -527,6 +610,557 @@ txt_classify() {
 
 show_txt() {   # show_txt <label> <file>
 	LC_ALL=C tr -cd '\11\12\40-\176' < "$2" | awk -v l="$1" '{ printf "        %-8s| %s\n", l, $0 }'
+}
+
+MAP_FROM=""; MAP_SRC=""; MAP_TO=""; MAP_MIN=""; MAP_GATE=""; MAP_HANDLER=""; MAP_RUNNING=""; MAP_ANSWER=""
+FW_ART=""
+fw_map_of() {
+	[ -f "$1" ] || { printf 'unknown'; return 0; }
+	python3 -I -c '
+import sys
+try:
+    d = open(sys.argv[1], "rb").read()
+except Exception:
+    print("unknown"); sys.exit(0)
+print("cpuram-low" if b"$VER: bigmig.cpuramlow " in d else ("z2-8m" if b"Emu68" in d else "unknown"))
+' "$1" 2>/dev/null || printf 'unknown'
+}
+map_word() {   # map_word <file> <key>: a key=value file's value, held to [a-z0-9.-]; empty when unusable
+	[ -f "$1" ] || return 0
+	awk -F= -v k="$2" '$1==k { v=$2; sub(/\r$/, "", v); print v; exit }' "$1" 2>/dev/null \
+		| LC_ALL=C grep -E '^[a-z0-9.-]{1,16}$' || true
+}
+map_resolve() {
+	MAP_FROM=""; MAP_SRC=""; MAP_TO=""; MAP_MIN=""; MAP_GATE="none"; MAP_HANDLER=""; MAP_RUNNING=""; FW_ART=""
+	local name dest
+	for name in $(mf set); do
+		[ "$(mfd "artifact.$name.role" "")" = firmware ] && FW_ART="$name"
+	done
+	[ -n "$FW_ART" ] || return 0                 # no firmware in this release: the map cannot move
+	MAP_TO=$(mfd "artifact.$FW_ART.map" "")
+	[ -n "$MAP_TO" ] || return 0
+	MAP_MIN=$(mfd "artifact.$FW_ART.share_handler_min" "")
+	dest=$(dest_of "$FW_ART") || dest=""
+	MAP_FROM=$(fw_map_of "$dest"); MAP_SRC="image"
+	MAP_RUNNING=$(map_word "$RUNMAP" map)
+	case "$MAP_RUNNING" in z2-8m|cpuram-low) : ;; *) MAP_RUNNING="" ;; esac
+	if [ "$MAP_FROM" = unknown ]; then
+		if [ -n "$MAP_RUNNING" ]; then MAP_FROM="$MAP_RUNNING"; MAP_SRC="running"; else MAP_SRC="none"; fi
+	fi
+	MAP_HANDLER=$(map_word "$SHARE_RECORD" handler)
+	case "$MAP_HANDLER" in [0-9]*.[0-9]*) : ;; *) MAP_HANDLER="" ;; esac
+	if [ "$MAP_TO" = cpuram-low ]; then
+		if [ "$MAP_FROM" = cpuram-low ]; then MAP_GATE="none"
+		elif [ -n "$MAP_HANDLER" ] && [ -n "$MAP_MIN" ] && ver_ge "$MAP_HANDLER" "$MAP_MIN"; then MAP_GATE="recorded"
+		else MAP_GATE="ask"; fi
+	elif [ "$MAP_FROM" = cpuram-low ]; then
+		MAP_GATE="reverse"
+	fi
+	return 0
+}
+map_report() {
+	[ -n "$FW_ART" ] && [ -n "$MAP_TO" ] || return 0
+	case "$MAP_GATE" in
+		none)     printf '  %-9s  ok   %s  (installed: %s, from the %s)\n' map "$MAP_TO" "$MAP_FROM" "$MAP_SRC" ;;
+		reverse)  printf '  %-9s BACK  %s -> %s  (back to the classic map: no question)\n' map "$MAP_FROM" "$MAP_TO" ;;
+		recorded) printf '  %-9s NEW   %s -> %s  (Share handler %s seen by the Main, needs %s: no question)\n' \
+		                 map "$MAP_FROM" "$MAP_TO" "$MAP_HANDLER" "$MAP_MIN" ;;
+		ask)      printf '  %-9s NEW   %s -> %s  (needs Share handler %s+: you will be asked first)\n' \
+		                 map "$MAP_FROM" "$MAP_TO" "$MAP_MIN" ;;
+	esac
+	if [ -n "$MAP_RUNNING" ] && [ "$MAP_SRC" = image ] && [ "$MAP_RUNNING" != "$MAP_FROM" ]; then
+		printf '  %-9s       (the RUNNING firmware is %s; the installed one, which this replaces, is %s)\n' \
+			'' "$MAP_RUNNING" "$MAP_FROM"
+	fi
+	return 0
+}
+map_explain() {
+	local g="" n
+	for n in $(mf set); do [ "$(mfd "artifact.$n.role" "")" = guest ] && g=$(mfd "artifact.$n.file" ""); done
+	say ""
+	say "  !! STOP: this update changes BigMig's MEMORY MAP"
+	say "     installed firmware: $MAP_FROM  ->  this release: $MAP_TO"
+	say ""
+	say "  The MiSTer Share handler on your Amiga disk (L:MiSTerFileSystem) older than $MAP_MIN"
+	say "  conflicts with the new memory map.  This update needs the NEW GUEST DISK first:"
+	if [ -n "$g" ]; then
+		say "  mount $g (from the release page: $(mfd release.notes ""))"
+	else
+		say "  mount this release's guest disk (from the release page: $(mfd release.notes ""))"
+	fi
+	say "  in a free hard-disk slot, start the Amiga, open it and run its Install -- then run"
+	say "  this update again.  Go on now ONLY if one of these is true:"
+	say "     a) the Share handler is already updated ($MAP_MIN or newer)"
+	say "     b) the new guest disk's Install has been run"
+	say "     c) I do not use the Share"
+	say "  Or:"
+	say "     d) fetch the guest disk only (nothing else is installed or changed)"
+	say "  Anything else cancels, and nothing on the card is changed."
+}
+map_ask() {
+	MAP_ANSWER=cancel
+	if [ -n "$MAP_CONFIRM" ]; then
+		MAP_ANSWER="$MAP_CONFIRM"; say "  (answered: $MAP_ANSWER, by BIGMIG_MAP_CONFIRM / the OSD)"; return 0
+	fi
+	if [ "$AUTO" = 1 ] || [ ! -t 0 ]; then
+		say "  (no keyboard to answer on: cancelled)"; return 0
+	fi
+	local a=""
+	if ! read -r -t 600 -p "  Your answer [a/b/c/d; Enter or anything else cancels]: " a; then
+		say ""; say "  (no answer: cancelled)"; return 0
+	fi
+	case "$a" in a|A) MAP_ANSWER=a ;; b|B) MAP_ANSWER=b ;; c|C) MAP_ANSWER=c ;; d|D) MAP_ANSWER=d ;; esac
+	return 0
+}
+map_gate() {
+	case "$MAP_GATE" in
+		reverse)
+			say "      memory map: $MAP_FROM -> $MAP_TO (back to the classic map): no question needed" ;;
+		recorded)
+			say "      memory map: $MAP_FROM -> $MAP_TO; the Main has seen Share handler $MAP_HANDLER"
+			say "      (>= $MAP_MIN, $SHARE_RECORD): no question needed" ;;
+		ask)
+			map_explain
+			map_ask
+			case "$MAP_ANSWER" in
+				a) say "      -> going on: (a) the Share handler is already updated" ;;
+				b) say "      -> going on: (b) the new guest disk's Install has been run" ;;
+				c) say "      -> going on: (c) the Share is not used" ;;
+				d) map_guest_only ;;              # never returns
+				*)
+					say ""
+					say "Nothing was changed.  Install the new guest disk first, then run this update again."
+					if [ "$CONSOLE" = 1 ]; then
+						say "BigMig: nothing changed (the new guest disk first)"
+						exit 0
+					fi
+					STATUS="error"; REASON="cancelled - new guest disk"; CODE=2
+					result_write
+					exit 2 ;;
+			esac ;;
+	esac
+	return 0
+}
+
+map_guest_only() {
+	say "      -> (d) the guest disk only: nothing else is installed or changed"
+	[ -n "$GUEST_NAME" ] || die "this release has no guest disk"
+	local dest="$GUEST_PATH" dir url sha size need_kb free_kb got
+	case "$GUEST_STATE" in
+		same)
+			say ""
+			say "  $dest is already on the card, and it is the release's (sha256 verified)."
+			map_guest_end "$dest" ;;
+		diff)
+			say ""
+			say "  ⚠ $dest already exists and DIFFERS from the release's copy."
+			say "    It is not overwritten, and no second copy is made: a guest disk that has been mounted"
+			say "    changes as the Amiga writes to it, so this is most likely the release's disk, used."
+			say "    Mount it and run its Install; or, if it is not, rename or remove it and choose (d) again."
+			die "guest disk differs: kept" ;;
+	esac
+	# absent, or delivered once and removed since: the user asked for it, so it is fetched again
+	dir=$(dirname "$dest")
+	dest_allow "$dest" "$(basename "$dest")" || exit 2
+	url=$(mf "artifact.$GUEST_NAME.url"); sha=$(mf "artifact.$GUEST_NAME.sha256")
+	size=$(mf "artifact.$GUEST_NAME.size")
+	need_kb=$(( size / 1024 + 1024 ))
+	free_kb=$(df -k "$FAT" 2>/dev/null | awk 'NR==2{print $4}')
+	case "${free_kb:-}" in
+		''|*[!0-9]*) warn "cannot read free space on $FAT — continuing" ;;
+		*) [ "$free_kb" -ge "$need_kb" ] || die "need ${need_kb}K free, have ${free_kb}K" ;;
+	esac
+	lock_take
+	mkdir -p "$dir" || die "cannot create $dir"
+	GUEST_PART="$dest.part"
+	rm -f "$GUEST_PART"
+	say "      guest HDF  <- $url"
+	fetch_to "$url" "$GUEST_PART" || { rm -f "$GUEST_PART"; die "download failed: guest HDF"; }
+	verify_file "$GUEST_PART" "$sha" "$size" || { rm -f "$GUEST_PART"; die "checksum mismatch: guest HDF"; }
+	sync
+	if [ -e "$dest" ]; then rm -f "$GUEST_PART"; die "guest disk appeared: kept"; fi
+	mv -n "$GUEST_PART" "$dest" 2>/dev/null
+	if [ -e "$GUEST_PART" ] || [ ! -f "$dest" ]; then rm -f "$GUEST_PART"; die "guest disk not moved"; fi
+	GUEST_PART=""
+	sync
+	got=$(sha_of "$dest") || die "guest disk unreadable"
+	[ "$got" = "$GUEST_WANT" ] || die "guest disk changed in place"
+	say ""
+	say "  delivered $dest  [${got:0:8} verified in place]"
+	map_guest_end "$dest"
+}
+map_guest_end() {
+	say ""
+	say "  Next: mount $(basename "$1") in a free hard-disk slot, start the Amiga,"
+	say "  open the disk and run its Install.  Then run this update again and answer (b)."
+	say "  Nothing else on the card was changed."
+	say "guest disk delivered; the update is still pending"
+	STATUS="update"; REASON="guest disk only"; CODE=0
+	result_write
+	if [ "$CONSOLE" = 1 ]; then
+		say "BigMig: the guest disk only (nothing else changed)"
+		exit 0
+	fi
+	pause_if_console
+	exit 0
+}
+
+AMIX_SCHEMA_MAX=1
+AMIX_FLATTEN_PY='
+import json, re, sys
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+def bad(m, code=3):
+    sys.stderr.write("amix.json: %s\n" % m); sys.exit(code)
+try:
+    d = json.load(open(sys.argv[1], "rb"))
+except Exception as e:
+    bad("not valid JSON (%s)" % type(e).__name__)
+if not isinstance(d, dict): bad("top level is not an object")
+s = d.get("amix_schema")
+if not isinstance(s, int) or isinstance(s, bool) or s < 1: bad("no amix_schema")
+if s > int(sys.argv[2]): bad("newer than me", 4)
+extra = set(d) - {"amix_schema", "generated", "kit", "upstream"}
+if extra: bad("unknown key(s): %s" % ",".join(sorted(extra)))
+out = []
+for part, keys in (("kit", ("file", "sha256", "size", "url", "version")), ("upstream", ("file", "sha256", "size", "url"))):
+    a = d.get(part)
+    if not isinstance(a, dict): bad("no %s" % part)
+    if set(a) != set(keys): bad("%s must have exactly %s" % (part, ",".join(keys)))
+    if not isinstance(a["size"], int) or isinstance(a["size"], bool) or a["size"] <= 0: bad("%s: size" % part)
+    if not HEX64.match(str(a["sha256"])): bad("%s: sha256 is not 64 lowercase hex" % part)
+    for k in keys:
+        v = str(a[k])
+        if "\t" in v or "\n" in v or not v: bad("%s.%s is empty or holds a tab or newline" % (part, k))
+        out.append("%s.%s\t%s\n" % (part, k, v))
+sys.stdout.write("".join(out))
+'
+AFLAT=""; AMIX_ERR=""
+amf() { awk -F'\t' -v k="$1" '$1==k{print $2; f=1; exit} END{ if(!f) exit 1 }' "$AFLAT"; }
+amix_manifest_read() {
+	local raw="$TMP/amix.json" rc=0 v
+	AFLAT=""; AMIX_ERR=""
+	if [ -n "$AMIX_MANIFEST_FILE" ]; then
+		cp "$AMIX_MANIFEST_FILE" "$raw" 2>/dev/null || { AMIX_ERR="cannot read the AMIX manifest"; return 1; }
+	elif [ -n "$MANIFEST_FILE" ]; then
+		AMIX_ERR="no AMIX manifest (local run)"; return 1
+	else
+		command -v curl >/dev/null 2>&1 || { AMIX_ERR="curl not found on this card"; return 1; }
+		if [ "$1" = probe ]; then
+			curl -fsSL --connect-timeout 10 --max-time 20 -o "$raw" "$BASE_URL/amix.json" 2>/dev/null || rc=$?
+		else
+			# shellcheck disable=SC2086
+			curl $CURL_OPTS -o "$raw" "$BASE_URL/amix.json" || rc=$?
+		fi
+		[ "$rc" = 0 ] || { AMIX_ERR="cannot fetch the AMIX manifest"; return 1; }
+	fi
+	[ -s "$raw" ] || { AMIX_ERR="the AMIX manifest is empty"; return 1; }
+	command -v python3 >/dev/null 2>&1 || { AMIX_ERR="python3 not found on this card"; return 1; }
+	python3 -I -c "$AMIX_FLATTEN_PY" "$raw" "$AMIX_SCHEMA_MAX" > "$TMP/amix.flat" || rc=$?
+	case "$rc" in
+		0) : ;;
+		4) AMIX_ERR="the AMIX manifest is newer than me"; return 1 ;;
+		*) AMIX_ERR="the AMIX manifest is malformed"; return 1 ;;
+	esac
+	AFLAT="$TMP/amix.flat"
+	v=$(amf kit.version)
+	amix_ver_ok "$v" || { AFLAT=""; AMIX_ERR="bad AMIX version in the AMIX manifest"; return 1; }
+	case "$(amf kit.url)" in https://?*) : ;; *) AFLAT=""; AMIX_ERR="AMIX kit url is not https://"; return 1 ;; esac
+	case "$(amf upstream.url)" in https://?*) : ;; *) AFLAT=""; AMIX_ERR="AMIX image url is not https://"; return 1 ;; esac
+	return 0
+}
+amix_offer() {
+	[ "$CONSOLE" = 1 ] || return 0
+	if [ -z "$TMP" ] || [ ! -d "$TMP" ]; then
+		TMP=$(mktemp -d "${TMPDIR:-/tmp}/bigmig_upd.XXXXXX") || return 0
+	fi
+	say ""
+	if ! amix_manifest_read probe; then
+		say "AMIX disk: not offered by this release ($AMIX_ERR)."
+		return 0
+	fi
+	local ver have n f
+	ver=$(amf kit.version)
+	have=$(amix_candidates); n=$(printf '%s' "$have" | grep -c . || true)
+	if [ "$AUTO" = 1 ]; then
+		if [ "$n" -eq 0 ]; then say "AMIX disk: none here; to make one, run this script from a terminal (or: bigmig_update.sh --make-amix)."
+		else say "AMIX disk: $n here; to make another, run this script from a terminal (or: bigmig_update.sh --make-amix)."; fi
+		return 0
+	fi
+	if [ "$n" -eq 0 ]; then
+		say "AMIX is Amiga UNIX, the Amiga's own UNIX System V.  AMIX disk: none on this card (AMIX $ver can be made here)."
+		console_ask "Make the AMIX disk and its configuration now? (downloads ~80 MB, needs ~2.1 GB free)" \
+			|| { say "AMIX disk: not made (later: run this again, or bigmig_update.sh --make-amix)."; return 0; }
+	else
+		say "AMIX disk(s) on this card:"
+		printf '%s\n' "$have" | while IFS= read -r f; do say "    games/Amiga/${f#"$GUEST_ROOT"/}"; done
+		console_ask_no "Make another AMIX disk?" || { say "AMIX disk: not made."; return 0; }
+	fi
+	say ""
+	if [ "$LOCK_OWNED" = 1 ]; then rm -rf "$LOCK_DIR"; LOCK_OWNED=0; fi
+	( AMIX_SUB=1; TMP=""; GUEST_PART=""; AMIX_WORK=""; BAR_PID=""; LOCK_OWNED=0; trap cleanup EXIT; do_make_amix ) || :
+	return 0
+}
+
+KIT_PY='
+import os, re, sys, tarfile
+src, dst = sys.argv[1], sys.argv[2]
+OK = re.compile(r"^amix-kit/(?:slice1/)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+DIRS = {"amix-kit", "amix-kit/slice1"}
+def bad(m):
+    sys.stderr.write("kit: %s\n" % m); sys.exit(3)
+try:
+    t = tarfile.open(src, "r:")
+except Exception as e:
+    bad("not a tar (%s)" % type(e).__name__)
+seen, total = set(), 0
+with t:
+    for m in t:
+        n = m.name.rstrip("/")
+        if n in seen: bad("member %r twice" % n)
+        seen.add(n)
+        if m.isdir():
+            if n not in DIRS: bad("unexpected folder %r" % n)
+            continue
+        if not m.isreg(): bad("member %r is not a regular file" % n)
+        if not OK.match(n) or ".." in n: bad("unexpected member %r" % n)
+        total += m.size
+        if total > 64 * 1024 * 1024: bad("larger than 64 MiB")
+        p = os.path.join(dst, n)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        f = t.extractfile(m)
+        with open(p, "xb") as o:
+            while True:
+                b = f.read(1 << 20)
+                if not b: break
+                o.write(b)
+if "amix-kit/KIT.txt" not in seen: bad("no amix-kit/KIT.txt")
+if "amix-kit/apply.sh" not in seen: bad("no amix-kit/apply.sh")
+'
+AMIX_DIR=""; AMIX_DEST=""
+amix_candidates() {   # every AMIX-BigMig-*.hdf at depth 1-2 under games/Amiga, one per line
+	local f
+	shopt -s nocaseglob
+	for f in "$GUEST_ROOT"/AMIX-BigMig-*.hdf "$GUEST_ROOT"/*/AMIX-BigMig-*.hdf; do
+		[ -f "$f" ] && printf '%s\n' "$f"
+	done
+	shopt -u nocaseglob
+	return 0
+}
+amix_place() {
+	local ver="$1" newest base i
+	newest=$(amix_candidates | awk -F/ 'NF { print tolower($NF) "\t" $0 }' | LC_ALL=C sort | tail -1 | cut -f2-)
+	[ -n "$newest" ] || newest=$(guest_candidates | awk -F/ 'NF { print tolower($NF) "\t" $0 }' | LC_ALL=C sort | tail -1 | cut -f2-)
+	if [ -n "$newest" ]; then AMIX_DIR=$(dirname "$newest"); else AMIX_DIR="$GUEST_ROOT"; fi
+	base="AMIX-BigMig-$ver"
+	AMIX_DEST="$AMIX_DIR/$base.hdf"
+	i=2
+	while [ -e "$AMIX_DEST" ] || [ -L "$AMIX_DEST" ]; do
+		[ "$i" -le 99 ] || die "AMIX-BigMig-$ver.hdf .. -99 all exist"
+		AMIX_DEST="$AMIX_DIR/$base-$i.hdf"; i=$((i+1))
+	done
+	dest_allow "$AMIX_DEST" "$(basename "$AMIX_DEST")" || exit 2
+	return 0
+}
+free_kb_of() {   # free_kb_of <dir>: the free KiB of the filesystem <dir> is (or would be) on; empty when unknown
+	local d="$1"
+	while [ ! -d "$d" ] && [ "$d" != / ] && [ -n "$d" ]; do d=$(dirname "$d"); done
+	df -k "$d" 2>/dev/null | awk 'NR==2{print $4}'
+}
+space_ok() {   # space_ok <need bytes> <dir> <what>
+	local need_kb=$(( $1 / 1024 + 65536 )) free_kb
+	free_kb=$(free_kb_of "$2")
+	case "${free_kb:-}" in
+		''|*[!0-9]*) warn "cannot read free space for $2 — continuing" ;;
+		*) [ "$free_kb" -ge "$need_kb" ] || die "need ${need_kb}K free for $3, have ${free_kb}K" ;;
+	esac
+	return 0
+}
+kit_field() {
+	awk -v r="$1" -v n="$2" '$1==r{c++; v=$n} END{ if (c!=1 || v=="") exit 1; print v }' "$AMIX_WORK/kit/amix-kit/KIT.txt"
+}
+kit_check() {
+	local k="$AMIX_WORK/kit/amix-kit" t="$AMIX_WORK/kit/amix-kit/KIT.txt" rec sha size path got listed
+	[ "$(head -n 1 "$t")" = "bigmig-amix-kit 1" ] || die "the AMIX kit's format is not one I know"
+	rec=$(awk 'NR>1 && NF && $1 !~ /^#/ && $1 != "vehicle" && $1 != "upstream" && $1 != "out" && $1 != "file" {print $1; exit}' "$t")
+	[ -z "$rec" ] || die "the AMIX kit has a record I do not know ('$rec')"
+	listed=$(awk '$1=="file"{print $4}' "$t" | LC_ALL=C sort)
+	[ -z "$(printf '%s\n' "$listed" | uniq -d)" ] || die "the AMIX kit lists a file twice"
+	while read -r rec sha size path; do
+		[ "$rec" = file ] || continue
+		case "$path" in ''|/*|*..*|KIT.txt) die "the AMIX kit lists a bad path '$path'" ;; esac
+		[ -f "$k/$path" ] || die "the AMIX kit lacks $path"
+		verify_file "$k/$path" "$sha" "$size" || die "AMIX kit member $path does not match KIT.txt"
+	done < "$t"
+	got=$(cd "$k" && find . -type f ! -name KIT.txt | sed 's|^\./||' | LC_ALL=C sort)
+	[ "$got" = "$listed" ] || die "the AMIX kit holds files KIT.txt does not list"
+	printf '%s\n' "$listed" | grep -qx apply.sh || die "the AMIX kit has no apply.sh"
+	return 0
+}
+AMIX_CFG_PY='
+import os, struct, sys
+fat, slot, disk, label = sys.argv[1:]
+SIZE, VERSION = 9344, 16
+KICK, LABEL, INFO, EXT, MEM, CHIP, FLP, IDE, SCAN, AUD, CPU, HD0 = 16, 1008, 1040, 1104, 1108, 1109, 1110, 1112, 1113, 1114, 1115, 1117
+OMMX, ZZNET, MODEL, HOST, MMU = 9319, 9320, 9321, 9328, 9342
+def out(m):
+    print(m); sys.exit(0)
+def z(b):
+    return bytes(b).split(b"\0")[0]
+def kick_major(path):
+    """the Kickstart major version, 0 = there but not readable as one (an encrypted ROM), None = not there"""
+    try:
+        with open(path, "rb") as f: h = f.read(16)
+    except OSError:
+        return None
+    if len(h) == 16 and h[0] == 0x11 and h[1] in (0x11, 0x14): return struct.unpack(">H", h[12:14])[0]
+    return 0
+def usable(rel):
+    if not rel: return False
+    m = kick_major(os.path.join(fat, os.fsdecode(rel)))
+    return m is not None and (m == 0 or m >= 37)
+base = None
+for n in [""] + list("123456789"):
+    try: b = open(os.path.join(fat, "config", "bigmig%s.cfg" % n), "rb").read()
+    except OSError: continue
+    if len(b) == SIZE and b[:8] == b"BIGMIGC1" and usable(z(b[KICK:LABEL])):
+        base = b; break
+c = bytearray(SIZE)
+c[0:8] = b"BIGMIGC1"
+struct.pack_into("<HH", c, 8, VERSION, SIZE)
+if base:
+    c[KICK:LABEL] = base[KICK:LABEL]
+    c[EXT:EXT + 4] = base[EXT:EXT + 4]
+    for o in (MEM, SCAN, AUD, CPU): c[o] = base[o]
+    c[CHIP] = 0x18 | (base[CHIP] & 2)
+    if struct.unpack_from("<H", base, 8)[0] >= 2 and base[HOST] <= 2: c[HOST] = base[HOST]
+else:
+    k = b"games/Amiga/KICK.ROM"
+    if not usable(k): out("no there is no Kickstart 2.04 or newer in your configurations")
+    c[KICK:KICK + len(k)] = k
+    c[MEM], c[CHIP], c[CPU] = 0x11, 0x18, 0x40
+c[FLP], c[FLP + 1], c[IDE] = 1, 1, 1
+d = os.fsencode(disk)
+if len(d) > 1000: out("no the path of the disk is too long")
+c[HD0] = 1
+c[HD0 + 2:HD0 + 2 + len(d)] = d
+c[OMMX], c[ZZNET], c[MODEL], c[MMU] = 1, 1, 2, 1
+if base and 1 <= base[ZZNET] <= 4: c[ZZNET] = base[ZZNET]
+kick = os.path.basename(os.fsdecode(z(c[KICK:LABEL])))
+l = label.encode("ascii")[:31]
+c[LABEL:LABEL + len(l)] = l
+i = ("060/AGA/%s/HD MMU\n%s" % ("N" if c[CHIP] & 2 else "P", kick)).encode("latin-1", "replace")[:63]
+c[INFO:INFO + len(i)] = i
+try:
+    os.makedirs(os.path.join(fat, "config"), exist_ok=True)
+    fd = os.open(slot, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    with os.fdopen(fd, "wb") as f:
+        f.write(c); f.flush(); os.fsync(f.fileno())
+except OSError as e:
+    out("no it could not be written (%s)" % (e.strerror or e))
+out("ok " + kick.encode("ascii", "replace").decode())
+'
+AMIX_CFG=""; AMIX_CFG_KICK=""
+amix_config() {
+	local n slot="" ans
+	AMIX_CFG=""; AMIX_CFG_KICK=""
+	for n in 1 2 3 4 5 6 7 8 9; do
+		if [ ! -e "$FAT/config/bigmig$n.cfg" ] && [ ! -L "$FAT/config/bigmig$n.cfg" ]; then slot="$FAT/config/bigmig$n.cfg"; break; fi
+	done
+	if [ -z "$slot" ]; then say "  its configuration was not made: the nine configurations are all in use."; return 1; fi
+	( dest_allow "$slot" "$(basename "$slot")" ) || return 1
+	ans=$(python3 -I -c "$AMIX_CFG_PY" "$FAT" "$slot" "$1" "$2" 2>/dev/null) || ans="no the maker failed"
+	case "$ans" in
+		"ok "*) AMIX_CFG="$slot"; AMIX_CFG_KICK="${ans#ok }"; return 0 ;;
+	esac
+	say "  its configuration was not made: ${ans#no }."
+	return 1
+}
+do_make_amix() {
+	AMIX_MODE=1            # every refusal from here on, the manifest's included, ends on the verdict line
+	preflight
+	TMP=$(mktemp -d "${TMPDIR:-/tmp}/bigmig_upd.XXXXXX") || die "cannot make a temp dir"
+	self_update            # 1.7.0 (nothing when the console runs this: it has looked already)
+	amix_manifest_read strict || die "$AMIX_ERR"
+	local t
+	for t in unzip xz dd od head; do need_tool "$t"; done
+	local ver kurl ksha ksize zurl zsha zsize
+	# the image is ~78 MB: the default 300 s ceiling is for the small files of an update
+	[ -n "${BIGMIG_CURL_OPTS:-}" ] || CURL_OPTS="-fsSL --connect-timeout 15 --max-time 3600"
+	ver=$(amf kit.version)
+	kurl=$(amf kit.url); ksha=$(amf kit.sha256); ksize=$(amf kit.size)
+	zurl=$(amf upstream.url); zsha=$(amf upstream.sha256); zsize=$(amf upstream.size)
+	amix_place "$ver"
+	say "════════════════════════════════════════════════"
+	say " BigMig: make the AMIX disk  ($UPDATER_VERSION)"
+	say "════════════════════════════════════════════════"
+	say " kit       : AMIX $ver  <- $kurl"
+	say " image     : $zurl"
+	say "             (amigaux's own release: downloaded by this card, never by BigMig)"
+	say " new disk  : $AMIX_DEST"
+	say ""
+	space_ok $(( ksize * 2 + zsize )) "$AMIX_DIR" "the AMIX downloads"
+	lock_take
+	mkdir -p "$AMIX_DIR" || die "cannot create $AMIX_DIR"
+	AMIX_WORK="$AMIX_DIR/.bigmig_amix"
+	rm -rf "$AMIX_WORK"; mkdir "$AMIX_WORK" || { AMIX_WORK=""; die "cannot create the AMIX work folder"; }
+	# bash runs the EXIT trap (cleanup: the work folder, the lock) on a signal only when one is trapped
+	trap 'die "interrupted"' INT TERM HUP
+	say "[1/4] the AMIX kit"
+	fetch_to "$kurl" "$AMIX_WORK/kit.tar.part" || die "download failed: AMIX kit"
+	verify_file "$AMIX_WORK/kit.tar.part" "$ksha" "$ksize" || die "checksum mismatch: AMIX kit"
+	mkdir "$AMIX_WORK/kit" || die "cannot create the AMIX work folder"
+	python3 -I -c "$KIT_PY" "$AMIX_WORK/kit.tar.part" "$AMIX_WORK/kit" || die "the AMIX kit is malformed"
+	kit_check
+	local kver kzsha kzsize osha omd5 osize
+	kver=$(kit_field vehicle 2) || die "the AMIX kit names no version"
+	kzsha=$(kit_field upstream 2) && kzsize=$(kit_field upstream 3) || die "the AMIX kit names no image"
+	osha=$(kit_field out 2) && omd5=$(kit_field out 3) && osize=$(kit_field out 4) || die "the AMIX kit names no result"
+	[ "$kver" = "$ver" ] || die "the AMIX kit is $kver, the manifest says $ver"
+	[ "$kzsha" = "$(printf '%s' "$zsha" | tr 'A-Z' 'a-z')" ] && [ "$kzsize" = "$zsize" ] \
+		|| die "the AMIX kit and the manifest name different images"
+	case "$osize" in ''|*[!0-9]*) die "the AMIX kit's result size is not a number" ;; esac
+	printf '%s' "$osha" | grep -qE '^[0-9a-f]{64}$' && printf '%s' "$omd5" | grep -qE '^[0-9a-f]{32}$' \
+		|| die "the AMIX kit's result sums are malformed"
+	say "      kit $ver verified  [${ksha:0:8}]; it makes a ${osize}-byte disk, md5 $omd5"
+	space_ok $(( zsize + osize + 67108864 + 2097152 )) "$AMIX_DIR" "the AMIX disk"
+	say "[2/4] amigaux's published image  ($zsize bytes)"
+	fetch_bar "$zurl" "$AMIX_WORK/upstream.zip.part" "$zsize" || die "download failed: the AMIX image"
+	verify_file "$AMIX_WORK/upstream.zip.part" "$zsha" "$zsize" || die "checksum mismatch: the AMIX image"
+	say "      verified  [${zsha:0:8}]"
+	say "[3/4] apply the kit  (unzip, the boot store, slice 1: several minutes)"
+	local part="$AMIX_WORK/$(basename "$AMIX_DEST").part"
+	sh "$AMIX_WORK/kit/amix-kit/apply.sh" "$AMIX_WORK/upstream.zip.part" "$part" || die "the AMIX kit did not apply"
+	say "[4/4] verify, deliver, and make its configuration  (reads the whole disk back)"
+	sync
+	verify_file "$part" "$osha" "$osize" || die "the AMIX disk is not the kit's (sha256)"
+	[ -e "$AMIX_DEST" ] && die "$(basename "$AMIX_DEST") appeared meanwhile: kept"
+	mv -n "$part" "$AMIX_DEST" 2>/dev/null
+	if [ -e "$part" ] || [ ! -f "$AMIX_DEST" ]; then die "the AMIX disk was not moved into place"; fi
+	sync
+	[ "$(wc -c < "$AMIX_DEST" | tr -d ' ')" = "$osize" ] || die "the AMIX disk changed in the move"
+	rm -rf "$AMIX_WORK"; AMIX_WORK=""
+	local rel="${AMIX_DEST#"$GUEST_ROOT"/}"
+	say ""
+	say "  made $AMIX_DEST  [md5 $omd5, sha256 verified]"
+	local label="${AMIX_DEST##*/AMIX-BigMig-}"
+	label="AMIX ${label%.hdf}"
+	if amix_config "games/Amiga/$rel" "$label"; then
+		say "  made config/$(basename "$AMIX_CFG"): \"$label\" (68060+, MMU On, Kickstart $AMIX_CFG_KICK)"
+		say ""
+		say "  To start AMIX: load BigMig, open the OSD (F12), Load configuration, \"$label\"."
+	else
+		say ""
+		say "  To start AMIX, set this in BigMig's OSD and save it as a configuration:"
+		say "    CPU 68060+ - MMU On - ZZ9000 network eth0 - a Kickstart 2.04 or newer (3.2.3 tested)"
+		say "    hard disk 0: games/Amiga/$rel"
+	fi
+	say "  The first start asks a few questions (names, passwords, network) and takes some minutes."
+	say "  Nothing else on the card was changed."
+	STATUS="amix_made"; REASON="AMIX disk made: games/Amiga/$rel"; CODE=0
+	result_write
+	if [ "${AMIX_SUB:-0}" = 1 ]; then say "AMIX disk: made - games/Amiga/$rel"; else say "BigMig: AMIX disk made - games/Amiga/$rel"; fi
+	pause_if_console
+	exit 0
 }
 
 stamp_get() {   # stamp_get <key>
@@ -755,6 +1389,7 @@ check_compute() {
 	plan_build
 	LATEST=$(mf release.tag)
 	installed_resolve
+	map_resolve            # 1.3.0: reads only
 
 	local name dest have want current=1
 	for name in $PLAN_ROLES; do
@@ -811,6 +1446,7 @@ check_compute() {
 	done
 	report_txt_and_guest
 	extras_report
+	map_report
 	return 0
 }
 
@@ -837,12 +1473,33 @@ report_txt_and_guest() {
 
 # ══ 7 . --install ════════════════════════════════════════════════════════════════════════════
 fetch_to() {   # fetch_to <url> <dest.part>
-	if [ -n "$MANIFEST_FILE" ] && [ -n "${BIGMIG_LOCAL_ASSETS:-}" ]; then
-		cp "$BIGMIG_LOCAL_ASSETS/$(basename "$1")" "$2" 2>/dev/null || return 1
+	if [ -n "$MANIFEST_FILE$AMIX_MANIFEST_FILE$SELF_MANIFEST_FILE" ] && [ -n "${BIGMIG_LOCAL_ASSETS:-}" ]; then
+		[ -f "$BIGMIG_LOCAL_ASSETS/$(basename "$1")" ] || return 1
+		rm -f "$2"
+		cat "$BIGMIG_LOCAL_ASSETS/$(basename "$1")" > "$2" 2>/dev/null || return 1
 		return 0
 	fi
 	# shellcheck disable=SC2086
 	curl $CURL_OPTS -o "$2" "$1"
+}
+
+bar_line() {   # bar_line <bytes> <of>: one line, drawn over itself
+	local w=30 p=$(( $1 * 100 / $2 )) f; [ "$p" -le 100 ] || p=100
+	f=$(printf '%*s' $(( p * w / 100 )) ''); f=${f// /#}
+	printf '\r      [%-*s] %3d %%  %d of %d MB ' "$w" "$f" "$p" $(( $1 / 1000000 )) $(( $2 / 1000000 ))
+}
+fetch_bar() {
+	[ -t 1 ] || { fetch_to "$1" "$2"; return; }
+	local rc=0 n
+	( trap - EXIT INT TERM HUP
+	  while kill -0 $$ 2>/dev/null; do
+		n=$(ls -ln "$2" 2>/dev/null | awk '{print $5}'); bar_line "${n:-0}" "$3"; sleep 1
+	  done ) & BAR_PID=$!
+	fetch_to "$1" "$2" || rc=$?
+	kill "$BAR_PID" 2>/dev/null; wait "$BAR_PID" 2>/dev/null; BAR_PID=""
+	[ "$rc" = 0 ] && bar_line "$3" "$3"
+	printf '\n'
+	return "$rc"
 }
 
 verify_file() {   # verify_file <path> <sha256> <size>
@@ -996,6 +1653,7 @@ do_install() {
 	plan_build
 	LATEST=$(mf release.tag)
 	installed_resolve
+	map_resolve            # 1.3.0: reads only; the question is map_gate, before phase 1
 
 	say "════════════════════════════════════════════════"
 	say " BigMig update  ($UPDATER_VERSION, protocol $UPDATER_PROTO)"
@@ -1050,6 +1708,9 @@ do_install() {
 			say "      guest -> $GUEST_PATH  (a new file, beside the ones already there)" ;;
 	esac
 	bootcore_check
+	map_report
+
+	map_gate
 
 	say "[1/7] space"
 	local total=0 sz
@@ -1087,6 +1748,12 @@ do_install() {
 			|| { rm -rf "$WORK"; die "checksum mismatch: $name"; }
 		mv "$WORK/$name.part" "$WORK/$name.ok" || { rm -rf "$WORK"; die "cannot stage $name"; }
 		say "      $name  verified  [${sha:0:8}]"
+		if [ "$name" = "$FW_ART" ] && [ -n "$MAP_TO" ]; then
+			local fwmap; fwmap=$(fw_map_of "$WORK/$name.ok")
+			if [ "$fwmap" != unknown ] && [ "$fwmap" != "$MAP_TO" ]; then
+				rm -rf "$WORK"; die "firmware map $fwmap is not the manifest's $MAP_TO"
+			fi
+		fi
 		# the core's sidecar rides with it, verified the same way
 		if mf "artifact.$name.sidecar.url" >/dev/null 2>&1; then
 			url=$(mf "artifact.$name.sidecar.url"); sha=$(mf "artifact.$name.sidecar.sha256")
@@ -1195,6 +1862,7 @@ do_install() {
 	notes
 	STATUS="current"; INSTALLED="$LATEST"; REASON="installed $LATEST"; CODE=0; CHANGES=""
 	result_write
+	amix_offer             # 1.5.1: the console only (a no-op for --install), never changes the verdict
 	[ "$CONSOLE" = 1 ] && { say ""; say "BigMig: installed $LATEST"; }
 	pause_if_console
 	exit 0
@@ -1506,6 +2174,52 @@ script_self_install() {
 	fi
 	return 0
 }
+script_put() {
+	local old new="$SCRIPT_HOME.new.$$"      # two checks may run at once (the OSD's page and the core-start one)
+	mkdir -p "$(dirname "$SCRIPT_HOME")" || return 1
+	if [ -f "$SCRIPT_HOME" ]; then
+		old=$(sed -n 's/^UPDATER_VERSION="\([0-9.]*\)".*/\1/p' "$SCRIPT_HOME" 2>/dev/null | head -n 1)
+		mkdir -p "$BACKUPS" && cp "$SCRIPT_HOME" "$BACKUPS/bigmig_update-${old:-unknown}.sh" || return 1
+	fi
+	cp "$1" "$new" && cmp -s "$1" "$new" || { rm -f "$new"; return 1; }
+	chmod +x "$new" 2>/dev/null
+	sync
+	mv -f "$new" "$SCRIPT_HOME" && sync
+}
+SELF_PY='
+import json, re, sys
+d = json.load(open(sys.argv[1], "rb"))
+v, h, n, u = str(d["version"]), str(d["sha256"]).lower(), d["size"], str(d["url"])
+if d.get("updater_schema") != 1 or not re.match(r"^[0-9]{1,4}(\.[0-9]{1,4}){1,3}$", v) or not re.match(r"^[0-9a-f]{64}$", h) \
+   or type(n) is not int or not 0 < n < 4000000 or not re.match(r"^https://[!-~]+$", u): sys.exit(3)
+print(v, h, n, u)
+'
+self_update() {
+	[ "$SELF_UPDATE" = 1 ] || return 0
+	SELF_UPDATE=0                                        # once per run
+	[ "$SELF_PATH" -ef "$SCRIPT_HOME" ] || return 0      # a copy run from elsewhere is somebody's choice
+	local j="$TMP/updater.json" new="$TMP/bigmig_update.sh" got ver sha size url
+	if [ -n "$SELF_MANIFEST_FILE" ]; then
+		cp "$SELF_MANIFEST_FILE" "$j" 2>/dev/null || return 0
+	elif [ -n "$MANIFEST_FILE" ]; then
+		return 0                                         # a local run: no network for this either
+	else
+		curl -fsSL --connect-timeout 10 --max-time 20 -o "$j" "$BASE_URL/updater.json" 2>/dev/null || return 0
+	fi
+	got=$(python3 -I -c "$SELF_PY" "$j" 2>/dev/null) || { warn "updater.json is not usable: this script stays $UPDATER_VERSION"; return 0; }
+	read -r ver sha size url <<< "$got"
+	ver_ge "$UPDATER_VERSION" "$ver" && return 0
+	say "This updater is $UPDATER_VERSION; $ver is out.  It updates itself first..."
+	if fetch_to "$url" "$new" && verify_file "$new" "$sha" "$size" && bash -n "$new" 2>/dev/null \
+	   && grep -q "^UPDATER_VERSION=\"$ver\"" "$new" && grep -qE "^UPDATER_PROTO=$UPDATER_PROTO([^0-9]|\$)" "$new" && script_put "$new"; then
+		say "  this script is $ver now"
+		rm -rf "$TMP"; TMP=""
+		export BIGMIG_SELF_UPDATE=0
+		exec bash "$SCRIPT_HOME" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+	fi
+	warn "the script could not update itself: going on with $UPDATER_VERSION"
+	return 0
+}
 # notes - read-only, at the end: cores this did not update, the Kickstart, the Linux version.
 notes() {
 	local s k="" f r
@@ -1554,6 +2268,13 @@ console_ask() {
 	if [ "$AUTO" = 1 ]; then say "$1 [Y/n] yes  (no keyboard here: the default answer)"; return 0; fi
 	if ! read -r -t 600 -p "$1 [Y/n] " a; then say ""; return 1; fi
 	case "$a" in ''|y|Y|yes|Yes|YES|s|S|si|Si|SI) return 0 ;; esac
+	return 1
+}
+console_ask_no() {
+	local a=""
+	if [ "$AUTO" = 1 ]; then say "$1 [y/N] no  (no keyboard here: the default answer)"; return 1; fi
+	if ! read -r -t 600 -p "$1 [y/N] " a; then say ""; return 1; fi
+	case "$a" in y|Y|yes|Yes|YES|s|S|si|Si|SI) return 0 ;; esac
 	return 1
 }
 do_console() {
@@ -1610,6 +2331,7 @@ do_console() {
 		ini_ensure
 		script_self_install
 		notes
+		amix_offer         # 1.5.1: never changes the verdict below
 		say ""
 		if [ -n "$INI_FAILED" ]; then
 			say "⚠ MiSTer.ini could not be updated ($INI_FAILED ): add  [BigMig]  and  main=$INI_MAIN  yourself."
@@ -1630,11 +2352,18 @@ bigmig_update.sh $UPDATER_VERSION (protocol $UPDATER_PROTO)
 
   (no arguments)       on a terminal (the MiSTer menu's Scripts entry, or ssh): the INSTALLER.
                        It shows what is on the card, asks once, and installs or updates BigMig —
-                       from nothing, or finishing an install left half-done.
-  --check              is there a newer release?  Read-only; writes only $RESULT.
+                       from nothing, or finishing an install left half-done.  Then it offers to
+                       make the AMIX disk (none on the card: [Y/n]; one already there: another, [y/N]).
+  --check              is there a newer release?  Installs nothing; writes $RESULT and, when a newer
+                       version of this script is out, the script itself.
                        exit 0 = up to date, 1 = update/repair available, 2 = error
   --install            download, verify and install the WHOLE set.  Refuses anything partial.
                        On a card with no BigMig core, the core goes to _Computer/.
+  --make-amix          make the AMIX disk: download amigaux's published AMIX image and the release's
+                       AMIX kit, apply the kit HERE, verify the result, and save it as
+                       games/Amiga[/<folder>]/AMIX-BigMig-<version>.hdf -- never over an existing
+                       file.  Installs nothing else.  Needs about 2.1 GB free there.  (What the
+                       installer runs when you answer yes to its AMIX question.)
   --channel <name>     stable (default) or beta.  Remembered in the stamp file after an install.
   --where              print what is installed and where, and exit.
   --version            print the updater version.
@@ -1649,7 +2378,7 @@ bigmig_update.sh $UPDATER_VERSION (protocol $UPDATER_PROTO)
 
 ⛔ This script never writes /media/fat/MiSTer (the generic Main every other core runs), never
    writes anything under linux/ except Emu68.img — linux/u-boot.txt is yours, and it is never
-   opened — never installs half a set, and never runs anything a manifest names.
+   opened — never installs half a set, and runs nothing it downloads except a verified newer version of itself.
 EOF
 }
 
@@ -1659,8 +2388,13 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 		--check)   MODE=check ;;
 		--install) MODE=install ;;
+		--make-amix) MODE=amix ;;
 		--where)   MODE=where ;;
 		--channel) shift; CHANNEL="${1:-}" ;;
+		--self-install)
+			if [ -f "$SCRIPT_HOME" ] && grep -q '^SELF_UPDATE=' "$SCRIPT_HOME"; then exit 0; fi
+			script_put "$SELF_PATH" && { say "this script ($UPDATER_VERSION) -> $SCRIPT_HOME"; exit 0; }
+			exit 1 ;;
 		--version) printf '%s (protocol %s)\n' "$UPDATER_VERSION" "$UPDATER_PROTO"; exit 0 ;;
 		-h|--help) usage; exit 0 ;;
 		*) usage >&2; exit 2 ;;
@@ -1676,6 +2410,7 @@ esac
 case "$MODE" in
 	check)   do_check ;;
 	install) do_install ;;
+	amix)    do_make_amix ;;
 	where)
 		preflight
 		say "card root : $FAT"
@@ -1686,6 +2421,9 @@ case "$MODE" in
 		for f in "$FAT/MiSTer_BigMig" "$FAT/linux/Emu68.img"; do
 			[ -f "$f" ] && say "$(printf '%-10s' "$(basename "$f")"): $f  [$(sha_of "$f" | cut -c1-8)]"
 		done
+		# 1.3.0: the installed firmware's memory map, and the Main's Share handler record
+		say "fw map    : $(fw_map_of "$FAT/linux/Emu68.img")  (running: $(map_word "$RUNMAP" map | grep . || printf 'not recorded'))"
+		say "share hdlr: $(map_word "$SHARE_RECORD" handler | grep . || printf 'not recorded')  ($SHARE_RECORD)"
 		guest_candidates | while IFS= read -r f; do
 			say "guest HDF : $f  [$(sha_of "$f" | cut -c1-8)]"
 		done

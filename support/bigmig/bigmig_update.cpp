@@ -39,6 +39,10 @@ static void info_error(struct bigmig_update_info *in, const char *reason)
 {
 	in->status = BIGMIG_UPD_ERROR;
 	in->changes = 0;
+#ifndef BIGMIG_DE25
+	in->map_ask = 0;         /* an error never asks the memory-map question */
+	in->map_min[0] = 0;
+#endif
 	snprintf(in->reason, sizeof(in->reason), "%s", reason ? reason : "unknown error");
 }
 
@@ -88,6 +92,26 @@ int bigmig_update_start_check(void)
 }
 
 extern char **environ;
+#ifndef BIGMIG_DE25
+static const char s_boot[] =
+	"s=$1; shift\n"
+	"b=${BIGMIG_BASE_URL:-https://raw.githubusercontent.com/raparici/BigMig-Emu68A9/main/updates}\n"
+	"if [ -z \"${BIGMIG_MANIFEST_FILE:-}\" ] && ! grep -q '^SELF_UPDATE=' \"$s\" && t=$(mktemp -d /tmp/bigmig_self.XXXXXX); then\n"
+	"  [ -r /etc/ssl/certs/cacert.pem ] && export SSL_CERT_FILE=/etc/ssl/certs/cacert.pem\n"
+	"  curl -fsSL --connect-timeout 10 --max-time 15 -o $t/j \"$b/updater.json\" &&\n"
+	"  r=$(python3 -I -c 'import json,re,sys\n"
+	"d=json.load(open(sys.argv[1]))\n"
+	"h,u=str(d[\"sha256\"]).lower(),str(d[\"url\"])\n"
+	"print(h,u) if re.match(r\"^[0-9a-f]{64}$\",h) and re.match(r\"^https://[!-~]+$\",u) else sys.exit(3)' $t/j) &&\n"
+	"  curl -fsSL --connect-timeout 10 --max-time 30 -o $t/bigmig_update.sh \"${r#* }\" &&\n"
+	"  echo \"${r%% *}  $t/bigmig_update.sh\" | sha256sum -c - && bash $t/bigmig_update.sh --self-install\n"
+	"  rm -rf $t\n"
+	"fi\n"
+	"exec bash \"$s\" \"$@\"\n";
+#define SPAWN_ARGV "bash", "-c", (char *)s_boot, "bigmig_update", (char *)BIGMIG_UPDATE_SCRIPT, "--check"
+#else
+#define SPAWN_ARGV "bash", (char *)BIGMIG_UPDATE_SCRIPT, "--check"
+#endif
 pid_t bigmig_update_spawn(const char *result, const char *log, const char *manifest_file)
 {
 	unlink(result);                                   /* never read a stale answer */
@@ -136,11 +160,11 @@ pid_t bigmig_update_spawn(const char *result, const char *log, const char *manif
 
 		if (extra)
 		{
-			char *const argv[] = { (char *)"bash", (char *)BIGMIG_UPDATE_SCRIPT, (char *)"--check", NULL };
-			execve("/bin/bash", argv, envp);
+			const char *const argv[] = { SPAWN_ARGV, NULL };
+			execve("/bin/bash", (char *const *)argv, envp);
 		}
 		else
-			execl("/bin/bash", "bash", BIGMIG_UPDATE_SCRIPT, "--check", (char *)NULL);
+			execl("/bin/bash", SPAWN_ARGV, (char *)NULL);
 		_exit(127);                                   /* only reached if the exec failed */
 	}
 	return p;                                         /* < 0: fork() failed */
@@ -185,6 +209,10 @@ static void parse_result_into(const char *path, struct bigmig_update_info *out)
 
 	char line[512];
 	int  proto = 0, changes = 0;
+#ifndef BIGMIG_DE25
+	int  map_ask = 0;                     /* `map_gate=ask` (client 1.3.0+) */
+	char map_min[sizeof(out->map_min)] = "";
+#endif
 	char status[24] = "";
 	char installed[sizeof(out->installed)] = "", latest[sizeof(out->latest)] = "";
 	char channel[sizeof(out->channel)] = "", reason[sizeof(out->reason)] = "";
@@ -204,6 +232,10 @@ static void parse_result_into(const char *path, struct bigmig_update_info *out)
 		else if (!strcmp(k, "channel"))       ascii_copy(channel,   sizeof(channel),   v);
 		else if (!strcmp(k, "reason"))        ascii_copy(reason,    sizeof(reason),    v);
 		else if (!strcmp(k, "changes"))       changes = parse_changes(v);
+#ifndef BIGMIG_DE25
+		else if (!strcmp(k, "map_gate"))      map_ask = !strcmp(v, "ask");
+		else if (!strcmp(k, "map_min"))       ascii_copy(map_min, sizeof(map_min), v);
+#endif
 	}
 	fclose(f);
 
@@ -218,6 +250,11 @@ static void parse_result_into(const char *path, struct bigmig_update_info *out)
 	if (channel[0])   snprintf(out->channel,   sizeof(out->channel),   "%s", channel);
 	snprintf(out->reason, sizeof(out->reason), "%s", reason);
 	out->changes = changes;
+#ifndef BIGMIG_DE25
+	/* the question belongs to an update only (never to "current" or an error) */
+	snprintf(out->map_min, sizeof(out->map_min), "%s", map_min);
+	out->map_ask = map_ask;
+#endif
 
 	if      (!strcmp(status, "current")) out->status = BIGMIG_UPD_CURRENT;
 	else if (!strcmp(status, "update"))  out->status = BIGMIG_UPD_AVAILABLE;
@@ -228,6 +265,9 @@ static void parse_result_into(const char *path, struct bigmig_update_info *out)
 		if (!out->reason[0])
 			snprintf(out->reason, sizeof(out->reason), "unknown answer '%s'", status);
 	}
+#ifndef BIGMIG_DE25
+	if (out->status != BIGMIG_UPD_AVAILABLE && out->status != BIGMIG_UPD_REPAIR) out->map_ask = 0;
+#endif
 }
 
 static void parse_result(void) { parse_result_into(BIGMIG_UPDATE_RESULT, &g_info); }

@@ -18,6 +18,12 @@ static_assert((int)(sizeof(helptext_timeouts) / sizeof(helptext_timeouts[0]))
               "helptext_timeouts[] must be as long as helptexts[]");
 
 static uint32_t update_timer = 0;
+#ifndef BIGMIG_DE25
+static char update_map_pick = 0;
+static char update_map_ran = 0;
+static int  update_d_done = 0;
+static const char update_d_done_text[] = "guest disk delivered; the update is still pending";
+#endif
 
 #define MSGQ_MAX  6
 #define MSGQ_TEXT 64

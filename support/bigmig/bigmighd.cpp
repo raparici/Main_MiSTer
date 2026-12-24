@@ -13,6 +13,8 @@
 #include <sched.h>
 #include <time.h>
 #include <errno.h>
+#include <fcntl.h>       /* HDF write-back: the reopen without O_SYNC (open, dup3) */
+#include <semaphore.h>   /* HDF write-back: the flusher thread's wake */
 
 #include "../../shmem.h"
 #include "bigmig_idle.h"
@@ -25,6 +27,9 @@
 #include "bigmighd.h"
 #include "../../ide_cdrom.h"
 #include "bigmig_container.h"
+#ifndef BIGMIG_DE25
+#include "bigmig_bmap.h"
+#endif
 
 #ifdef BIGMIG_DE25
 #include <fcntl.h>
@@ -166,6 +171,20 @@ static void *guest_ptr(uint32_t phys, uint32_t len)
 	return NULL;
 }
 
+#ifndef BIGMIG_DE25
+static const volatile uint32_t *s_bmap_blk = NULL;
+static struct bigmig_bmap s_map;
+static int s_map_ok = 0;
+static int hd_buf_allowed(uint32_t phys, uint32_t len)
+{
+	if (!s_bmap_blk || bigmig_bmap_word(s_bmap_blk, 0) != BIGMIG_BMAP_MAGIC) return 1;   /* no map: as before */
+	if (!s_map_ok || bigmig_bmap_word(s_bmap_blk, 1) != s_map.gen) s_map_ok = bigmig_bmap_read(s_bmap_blk, &s_map);
+	if (!s_map_ok || !s_map.on) return 1;
+	if (phys >= ZZ9000_VRAM_DMA_PHYS && (uint64_t)phys + len <= ZZ9000_VRAM_DMA_END) return 1;
+	return bigmig_bmap_class(&s_map, phys, len) != BIGMIG_BMAP_NONE;
+}
+#endif
+
 static char     s_cd_id[CD_MAX_UNITS][1100];
 static uint32_t s_cd_change[CD_MAX_UNITS];
 
@@ -193,6 +212,184 @@ static struct { uint32_t base_lba, win_blocks; } s_win[HDF_MAX_UNITS];
 static int      s_auto_owner[HDF_MAX_UNITS] = { -1, -1, -1, -1 };   /* slot whose container fed this unit, or -1 */
 static fileTYPE s_auto_file[HDF_MAX_UNITS];                          /* the auto-mounted units' own descriptors  */
 
+#define HDF_WB_SUFFIX   ".unsafe.hdf"
+#define HDF_WB_IDLE_MS  1000   /* quiet this long after the last write => fdatasync */
+#define HDF_WB_CAP_MS   2000   /* never dirty longer than this, writes or not */
+#define HDF_WB_TICK_MS  100    /* the flusher's tick while some unit is dirty              */
+#define HDF_WB_QUIESCE_MS 5000 /* the longest a teardown waits for the flusher's lock */
+
+static volatile int s_wb_unit[HDF_MAX_UNITS];   /* 1 = this unit's descriptor is write-back (*.unsafe.hdf) */
+static volatile int s_wb_nothread = 0;           /* the flusher would not start: every image stays O_SYNC   */
+static uint64_t s_wb_since[HDF_MAX_UNITS];       /* mono ns of the first write not yet synced; 0 = clean */
+static uint64_t s_wb_last[HDF_MAX_UNITS];        /* mono ns of the last write                              */
+static pthread_mutex_t s_wb_mx;                  /* the descriptors' lifetime vs. an fdatasync on them     */
+static pthread_once_t  s_wb_once = PTHREAD_ONCE_INIT;
+static sem_t     s_wb_sem;                       /* posted on a clean -> dirty edge and on stop            */
+static pthread_t s_wb_thread;
+static volatile int s_wb_running = 0;
+static volatile int s_wb_quit = 0;
+static volatile unsigned s_wb_syncs = 0, s_wb_fails = 0;
+
+static void wb_init_once(void)
+{
+	pthread_mutexattr_t a;
+	pthread_mutexattr_init(&a);
+	pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
+	pthread_mutex_init(&s_wb_mx, &a);
+	pthread_mutexattr_destroy(&a);
+	sem_init(&s_wb_sem, 0, 0);
+}
+static void wb_init(void) { pthread_once(&s_wb_once, wb_init_once); }
+
+/* The opt-in: a file name ending in ".unsafe.hdf", any case.  The flusher must be running. */
+static int wb_unsafe_name(const char *path)
+{
+	if (!path || s_wb_nothread) return 0;
+	size_t n = strlen(path), k = sizeof(HDF_WB_SUFFIX) - 1;
+	return n > k && strcasecmp(path + n - k, HDF_WB_SUFFIX) == 0;
+}
+
+static inline int wb_due(uint64_t now, uint64_t since, uint64_t last)
+{
+	if (!since) return 0;
+	if (now > last  && now - last  >= (uint64_t)HDF_WB_IDLE_MS * 1000000ull) return 1;
+	if (now > since && now - since >= (uint64_t)HDF_WB_CAP_MS  * 1000000ull) return 1;
+	return 0;
+}
+
+/* Called by do_transfer() after a write that moved at least one block into the file. */
+static void wb_mark(uint32_t u)
+{
+	if (u >= HDF_MAX_UNITS || !s_wb_unit[u]) return;   /* an O_SYNC unit is on the card already */
+	uint64_t now = bigmig_mono_ns(), zero = 0;
+	__atomic_store_n(&s_wb_last[u], now, __ATOMIC_SEQ_CST);
+	if (__atomic_compare_exchange_n(&s_wb_since[u], &zero, now, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+	    && s_wb_running)
+		sem_post(&s_wb_sem);                     /* the clean -> dirty edge: at most once per sync */
+}
+
+static int wb_sync(uint32_t u, int force, int wait_ms = -1)
+{
+	if (u >= HDF_MAX_UNITS) return 0;
+	wb_init();
+	if (wait_ms < 0) pthread_mutex_lock(&s_wb_mx);
+	else
+	{
+		struct timespec dl;
+		clock_gettime(CLOCK_REALTIME, &dl);
+		dl.tv_sec  += wait_ms / 1000;
+		dl.tv_nsec += (long)(wait_ms % 1000) * 1000000L;
+		if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+		if (pthread_mutex_timedlock(&s_wb_mx, &dl) != 0) return -2;
+	}
+	uint64_t since = __atomic_exchange_n(&s_wb_since[u], 0, __ATOMIC_SEQ_CST);
+	int r = 0;
+	if (since || force)
+	{
+		drive_t *d = &ide_inst[u >> 1].drive[u & 1];
+		if (d->present && !d->cd && d->f && d->f->filp && (d->f->mode & O_RDWR))
+		{
+			if (fdatasync(fileno(d->f->filp)) == 0) s_wb_syncs++;
+			else
+			{
+				r = -1;
+				s_wb_fails++;
+				printf("[bigmigHD] unit %u: fdatasync failed (%s)\n", u, strerror(errno));
+			}
+		}
+	}
+	pthread_mutex_unlock(&s_wb_mx);
+	return r;
+}
+
+/* for bigmighd_quiesce(): every dirty unit, each lock wait bounded by wait_ms */
+static void wb_sync_all(int wait_ms)
+{
+	for (uint32_t u = 0; u < HDF_MAX_UNITS; u++)
+		if (wb_sync(u, 0, wait_ms) == -2)
+			printf("[bigmigHD] unit %u: not synced at teardown -- the flusher has held the card for %d ms\n", u, wait_ms);
+}
+
+static void wb_drop_osync(int u, fileTYPE *f, const char *path)
+{
+	s_wb_unit[u] = 0;
+	if (!f || !f->filp || !(f->mode & O_RDWR) || (f->mode & O_SYNC) != O_SYNC || !wb_unsafe_name(path)) return;
+	int fd = fileno(f->filp);
+	char p[48];
+	snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
+	int nfd = open(p, O_RDWR | O_CLOEXEC);
+	if (nfd < 0 || dup3(nfd, fd, O_CLOEXEC) < 0)
+	{
+		printf("[bigmigHD] unit %d: cannot re-open without O_SYNC (%s) -- this slot stays synchronous\n",
+		       u, strerror(errno));
+		if (nfd >= 0) close(nfd);
+		return;
+	}
+	close(nfd);
+	f->mode &= ~O_SYNC;
+	s_wb_unit[u] = 1;
+	printf("[bigmigHD] unit %d: " HDF_WB_SUFFIX " -> write-back (synced on CMD_UPDATE, after 1 s idle, at most 2 s dirty, "
+	       "at eject/reset/core load; a power cut can cost the last writes)\n", u);
+}
+
+struct wb_hold
+{
+	wb_hold()  { wb_init(); pthread_mutex_lock(&s_wb_mx); }
+	~wb_hold() { pthread_mutex_unlock(&s_wb_mx); }
+};
+
+static void *wb_thread(void *)
+{
+	while (!s_wb_quit)
+	{
+		int dirty = 0;
+		for (uint32_t u = 0; u < HDF_MAX_UNITS; u++)
+			if (__atomic_load_n(&s_wb_since[u], __ATOMIC_SEQ_CST)) dirty = 1;
+		if (!dirty) { sem_wait(&s_wb_sem); continue; }   /* all clean: no wakeups at all */
+
+		struct timespec ts = { 0, (long)HDF_WB_TICK_MS * 1000000L };
+		nanosleep(&ts, NULL);
+		uint64_t now = bigmig_mono_ns();
+		for (uint32_t u = 0; u < HDF_MAX_UNITS; u++)
+			if (wb_due(now, __atomic_load_n(&s_wb_since[u], __ATOMIC_SEQ_CST),
+			                __atomic_load_n(&s_wb_last[u], __ATOMIC_SEQ_CST)))
+				wb_sync(u, 0);
+	}
+	s_wb_running = 0;
+	return NULL;
+}
+
+static void wb_start(void)
+{
+	if (s_wb_running) return;
+	wb_init();
+
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+#ifndef BIGMIG_DE25
+	cpu_set_t set;
+	CPU_ZERO(&set);
+	CPU_SET(0, &set);
+	pthread_attr_setaffinity_np(&attr, sizeof(set), &set);
+#endif
+	struct sched_param sp;
+	memset(&sp, 0, sizeof(sp));
+	pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+	pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+	pthread_attr_setschedparam(&attr, &sp);
+
+	s_wb_quit = 0;
+	s_wb_running = 1;
+	if (pthread_create(&s_wb_thread, &attr, wb_thread, NULL) != 0)
+	{
+		printf("[bigmigHD] write-back thread would not start (%s) -- " HDF_WB_SUFFIX " images stay O_SYNC\n", strerror(errno));
+		s_wb_running = 0;
+		s_wb_nothread = 1;
+	}
+	else pthread_detach(s_wb_thread);
+	pthread_attr_destroy(&attr);
+}
+
 static void release_children(int owner)
 {
 	for (int u = 0; u < HDF_MAX_UNITS; u++)
@@ -200,6 +397,7 @@ static void release_children(int owner)
 		if (s_auto_owner[u] != owner) continue;
 		printf("[bigmigHD] unit %d: released (slot %d's container is going away)\n", u, owner);
 		ide_img_set(u, 0, 0);                    /* closes s_auto_file[u]: it is the drive's f */
+		s_wb_unit[u] = 0;
 		s_win[u].base_lba = 0;
 		s_win[u].win_blocks = 0;
 		s_auto_owner[u] = -1;
@@ -218,12 +416,15 @@ static int free_unit(void)
 
 static int auto_open(int u, int owner, const char *path, int rw, const struct bigmig_window *w)
 {
-	if (!FileOpenEx(&s_auto_file[u], path, rw ? (O_RDWR | O_SYNC) : O_RDONLY))
+	const int wb = rw && wb_unsafe_name(path);
+	s_wb_unit[u] = 0;
+	if (!FileOpenEx(&s_auto_file[u], path, rw ? (O_RDWR | (wb ? 0 : O_SYNC)) : O_RDONLY))
 	{
 		printf("[bigmigHD] unit %d: cannot open %s again for entry %d of slot %d's container\n", u, path, w->entry, owner);
 		return 0;
 	}
 	ide_img_set(u, &s_auto_file[u], 0);
+	s_wb_unit[u] = wb;
 	s_win[u].base_lba = w->base_lba;
 	s_win[u].win_blocks = w->win_blocks;
 	s_auto_owner[u] = owner;
@@ -235,6 +436,10 @@ static int auto_open(int u, int owner, const char *path, int rw, const struct bi
 int bigmighd_open(int unit, const char *path)
 {
 	if (unit < 0 || unit >= HDF_MAX_UNITS) return ide_open(unit, path);
+
+	for (int u = 0; u < HDF_MAX_UNITS; u++)
+		if (u == unit || s_auto_owner[u] == unit) wb_sync((uint32_t)u, 0);
+	wb_hold hold;
 
 	if (!path || !path[0])
 	{
@@ -252,12 +457,14 @@ int bigmighd_open(int unit, const char *path)
 
 	release_children(unit);                      /* re-open or eject: this slot's container goes away first */
 
+	s_wb_unit[unit] = 0;                         /* HDF write-back: set again below, for a *.unsafe.hdf only */
 	int r = ide_open(unit, path);
 	s_win[unit].base_lba = 0;
 	s_win[unit].win_blocks = 0;
 
 	drive_t *d = &ide_inst[unit >> 1].drive[unit & 1];
 	if (!d->present || d->cd || !d->f || !d->f->opened()) return r;
+	wb_drop_osync(unit, d->f, path);             /* HDF write-back: ide.cpp opened it O_SYNC; *.unsafe.hdf only */
 
 	struct bigmig_window w[BIGMIG_MAX_WINDOWS];
 	int n = bigmig_probe_container(fileno(d->f->filp), (uint64_t)d->f->size, unit, w, BIGMIG_MAX_WINDOWS);
@@ -379,6 +586,9 @@ static void do_cd_transfer(uint32_t command, drive_t *d, track_t *t, uint32_t bl
 
 	size_t len = (size_t)count * BIGMIG_CD_BLOCK;
 	uint8_t *dst = (uint8_t *)guest_ptr(buffer_phys, (uint32_t)len);
+#ifndef BIGMIG_DE25
+	if (dst && !hd_buf_allowed(buffer_phys, (uint32_t)len)) dst = NULL;
+#endif
 	if (!dst) { s_box->status = be32(HDFERR_BADBUFFER); return; }
 
 	static uint8_t frame[2352];
@@ -413,6 +623,9 @@ static void do_transfer(uint32_t command, uint32_t unit, uint32_t block,
 
 	size_t len = (size_t)count << 9;
 	uint8_t *dst = (uint8_t *)guest_ptr(buffer_phys, (uint32_t)len);
+#ifndef BIGMIG_DE25
+	if (dst && !hd_buf_allowed(buffer_phys, (uint32_t)len)) dst = NULL;
+#endif
 	if (!dst) { s_box->status = be32(HDFERR_BADBUFFER); return; }
 
 	if (command == HDFCMD_WRITE && !(d->f->mode & O_RDWR)) { s_box->status = be32(HDFERR_READONLY); return; }
@@ -446,6 +659,7 @@ static void do_transfer(uint32_t command, uint32_t unit, uint32_t block,
 			done += n;
 		}
 		served += (uint32_t)(done >> 9);
+		if (command == HDFCMD_WRITE && done > 0) wb_mark(unit);   /* HDF write-back */
 		if ((size_t)done != rem)
 		{
 			s_errors++;
@@ -526,7 +740,7 @@ static uint32_t serve_one(void)
 			{ s_box->status = be32(HDFERR_OK); break; }
 		drive_t *d = unit_drive(unit);
 		if (!d) { s_box->status = be32(HDFERR_NOUNIT); break; }
-		s_box->status = be32(fdatasync(fileno(d->f->filp)) == 0 ? HDFERR_OK : HDFERR_IO);
+		s_box->status = be32(wb_sync(unit, 1) == 0 ? HDFERR_OK : HDFERR_IO);
 		break;
 	}
 
@@ -731,6 +945,12 @@ void bigmighd_start(void)
 #endif
 	s_vram = (uint8_t *)shmem_map(ZZ9000_VRAM_DMA_PHYS, ZZ9000_VRAM_DMA_SIZE);
 	if (!s_vram) printf("[bigmigHD] cannot map the ZZ9000 VRAM -- VRAM buffers will be refused (the driver bounces them)\n");
+#ifndef BIGMIG_DE25
+	{
+		uint8_t *pg = (uint8_t *)shmem_map(BIGMIG_BMAP_PAGE_PA, 0x1000u);
+		s_bmap_blk = pg ? (const volatile uint32_t *)(pg + BIGMIG_BMAP_PAGE_OFF) : NULL;
+	}
+#endif
 #ifdef BIGMIG_DE25
 	else printf("[bigmigHD] ZZ9000 VRAM %08x-%08x mapped: transfers to and from VRAM are served directly\n",
 	            ZZ9000_VRAM_DMA_PHYS, ZZ9000_VRAM_DMA_END - 1u);
@@ -744,6 +964,9 @@ void bigmighd_start(void)
 		bigmig_waiter_watch(&s_wake_hd, 1, &s_open_gen, 0xFFFFFFFFu);
 		bigmig_wake_register(&s_wake_hd, "bigmighd");
 	}
+
+	/* HDF write-back: the flusher first, so it is there before the first write can be served. */
+	wb_start();
 
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
@@ -798,20 +1021,21 @@ void bigmighd_start(void)
 
 int bigmighd_quiesce(unsigned timeout_ms)
 {
-	if (!s_running || !s_box) return 1;
+	if (!s_running || !s_box) { wb_sync_all(HDF_WB_QUIESCE_MS); return 1; }
 
 	for (unsigned waited = 0; waited < timeout_ms * 10; waited++)
 	{
-		if (!s_busy && s_box->seq_req == s_box->seq_done) return 1;
+		if (!s_busy && s_box->seq_req == s_box->seq_done) { wb_sync_all(HDF_WB_QUIESCE_MS); return 1; }
 		bigmig_waiter_kick_if_pending(&s_wake_hd);
 
 		struct timespec ts = { 0, 100000 };
 		nanosleep(&ts, NULL);
 	}
 
+	wb_sync_all(HDF_WB_QUIESCE_MS);
 	printf("[bigmigHD] still busy after %u ms — continuing anyway;\n"
-	       "           a transfer may be cut short, though O_SYNC means anything already\n"
-	       "           acknowledged to the guest is on the card\n", timeout_ms);
+	       "           a transfer may be cut short; every write acknowledged before it\n"
+	       "           has been fdatasync'ed to the card\n", timeout_ms);
 	return 0;
 }
 
@@ -822,6 +1046,8 @@ void bigmighd_stop(void)
 	bigmighd_quiesce(500);
 	s_quit = 1;
 	bigmig_wake_kick_now(&s_wake_hd);
+	s_wb_quit = 1;                          /* HDF write-back: quiesce() above already synced every unit */
+	if (s_wb_running) sem_post(&s_wb_sem);
 
 	struct timespec ts;
 	clock_gettime(CLOCK_REALTIME, &ts);

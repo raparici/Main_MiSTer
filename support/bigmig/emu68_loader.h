@@ -77,6 +77,7 @@ const char *emu68_default_kick_path(void);
 
 #ifndef BIGMIG_DE25   /* DE10 address; on the DE25 every page below is in the contract block */
 #define EMU68_HEALTH_PA           0x287F0000u
+#define EMU68_BMAP_PA             (EMU68_HEALTH_PA + 0x28C0u)
 #endif
 
 #define EMU68_EXTROM_DESC_PA      (EMU68_HEALTH_PA + 0x5000u)

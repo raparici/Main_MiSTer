@@ -204,4 +204,9 @@ void bigmig_ConfigAutofire(unsigned char autofire, unsigned char mask);
 void bigmig_set_extcfg(unsigned int ext_cfg);
 unsigned int bigmig_get_extcfg();
 
+#ifndef BIGMIG_DE25
+#define BIGMIG_EXTCFG_TURBO_BLIT 0x01000000u
+static inline int bigmig_turbo_blit_on(unsigned int ext_cfg) { return !(ext_cfg & BIGMIG_EXTCFG_TURBO_BLIT); }
+#endif
+
 #endif

@@ -1206,14 +1206,27 @@
 		helptext_idx = HELPTEXT_BIGMIG_SYSTEM;
 		menumask = 0x7FF;
 		if (bigmig_config.rtg_off) menumask &= ~0x10u;
+#ifndef BIGMIG_DE25
+		menumask = ((menumask & ~1u) << 1) | (menumask & 1u) | 2u;
+#endif
 		OsdSetTitle("System");
 		parentstate = menustate;
 
 		m = 0;
 		OsdWrite(m++, "", 0, 0);
+#ifndef BIGMIG_DE25
+		{
+		const uint32_t bmsys_vis = menusub;
+		const uint32_t menusub = bmsys_vis == 0 ? 0u : bmsys_vis == 1 ? 99u : bmsys_vis - 1u;
+#endif
 		strcpy(s, " Chipset  : ");
 		strcat(s, bigmig_chipset_msg[(bigmig_config.chipset >> 2) & 7]);
 		OsdWrite(m++, s, menusub == 0, 0);
+#ifndef BIGMIG_DE25
+		strcpy(s, " Turbo Blitter: ");
+		strcat(s, bigmig_turbo_blit_on(bigmig_get_extcfg()) ? "ON (Default)" : "OFF");
+		OsdWrite(m++, s, bmsys_vis == 1, 0);
+#endif
 		strcpy(s, " ChipRAM  : ");
 		strcat(s, bigmig_memory_chip_msg[bigmig_config.memory & 0x03]);
 		OsdWrite(m++, s, menusub == 1, 0);
@@ -1237,7 +1250,9 @@
 		}
 
 		OsdWrite(m++, "", 0, 0);
+#ifdef BIGMIG_DE25
 		OsdWrite(m++, " Zorro Boards", 0, 0);
+#endif
 		strcpy(s, " ZZ9000 RTG    : ");
 #ifdef BIGMIG_DE25
 		strcat(s, "ON (fixed)");
@@ -1275,6 +1290,9 @@
 
 		for (int i = m; i < OsdGetSize() - 1; i++) OsdWrite(i, "", 0, 0);
 		OsdWrite(OsdGetSize() - 1, STD_BACK, menusub == 10, 0);
+#ifndef BIGMIG_DE25
+		}
+#endif
 		bigmig_page_note_draw(MENU_BIGMIG_CHIPSET1);
 
 		menustate = MENU_BIGMIG_CHIPSET2;
@@ -1283,6 +1301,17 @@
 	case MENU_BIGMIG_CHIPSET2:
 		saved_menustate = MENU_BIGMIG_CHIPSET1;
 		if (bigmig_page_note_due(MENU_BIGMIG_CHIPSET1)) menustate = MENU_BIGMIG_CHIPSET1;
+#ifndef BIGMIG_DE25
+		if ((select || minus || plus) && menusub == 1)
+		{
+			bigmig_set_extcfg(bigmig_get_extcfg() ^ BIGMIG_EXTCFG_TURBO_BLIT);
+			menustate = MENU_BIGMIG_CHIPSET1;
+		}
+		{
+		const uint32_t bmsys_vis = menusub;
+		uint32_t menusub = bmsys_vis == 0 ? 0u : bmsys_vis == 1 ? 99u : bmsys_vis - 1u;
+		const uint32_t bmsys_in = menusub;
+#endif
 
 		if (select || minus || plus)
 		{
@@ -1425,6 +1454,10 @@
 #endif
 			}
 		}
+#ifndef BIGMIG_DE25
+		if (menusub != bmsys_in || menustate == MENU_BIGMIG_MAIN1) ::menusub = menusub;
+		}
+#endif
 
 		if (menu)
 		{
@@ -1985,6 +2018,21 @@
 			m = 0;
 			while (m < 3) OsdWrite(m++);
 
+#ifndef BIGMIG_DE25
+			if (update_d_done)
+			{
+				menumask = 0x01;
+				nr = bigmig_update_wrap(update_d_done_text, 28, wr, BIGMIG_UPDATE_WRAP_ROWS);
+				for (i = 0; i < nr; i++)
+				{
+					snprintf(s, sizeof(s), " %.28s", wr[i]);
+					OsdWrite(m++, s);
+				}
+				OsdWrite(m++);
+				OsdWrite(m++, "              OK", menusub == 0);
+			}
+			else
+#endif
 			if (u->status == BIGMIG_UPD_CURRENT)
 			{
 				/* one row, one dismiss.  His wording, and it fits: 27 of 29. */
@@ -2001,6 +2049,36 @@
 				OsdWrite(m++);
 				OsdWrite(m++, "              OK", menusub == 0);
 			}
+#ifndef BIGMIG_DE25
+			else if (u->map_ask)
+			{
+				menumask = 0x1F;   /* five rows, Cancel + a / b / c / d */
+				m = 1;
+				if (u->status == BIGMIG_UPD_REPAIR)
+					OsdWrite(m++, " Installed files changed");   /* 24 */
+				else
+					OsdWrite(m++, " Updates are available.");    /* 23 */
+				snprintf(msg, sizeof(msg), "%s  (from %s)", u->latest, u->installed);
+				nr = bigmig_update_wrap(msg, 26, wr, 2);
+				for (i = 0; i < nr; i++)
+				{
+					snprintf(s, sizeof(s), "   %.26s", wr[i]);
+					OsdWrite(m++, s);
+				}
+				OsdWrite(m++);
+				OsdWrite(m++, " STOP: this update changes");    /* 26   wording */
+				OsdWrite(m++, " the memory map. An old Share"); /* 29 */
+				OsdWrite(m++, " handler conflicts with it:");   /* 27 */
+				OsdWrite(m++, " install the NEW guest disk");   /* 27 */
+				OsdWrite(m++, " first (its Install). Pick:");   /* 27 */
+				OsdWrite(m++);
+				OsdWrite(m++, "  Cancel",                      menusub == 0);   /*  8 */
+				OsdWrite(m++, "  a) Share handler updated",    menusub == 1);   /* 26 */
+				OsdWrite(m++, "  b) Guest disk Install done",  menusub == 2);   /* 28 */
+				OsdWrite(m++, "  c) I do not use the Share",   menusub == 3);   /* 27 */
+				OsdWrite(m++, "  d) Get only the guest disk",  menusub == 4);   /* 28  fetches the HDF, nothing else */
+			}
+#endif
 			else if (u->status == BIGMIG_UPD_AVAILABLE || u->status == BIGMIG_UPD_REPAIR)
 			{
 				menumask = 0x03;
@@ -2077,11 +2155,34 @@
 		break;
 
 	case MENU_BIGMIG_UPDATE_INPUT:
+#ifndef BIGMIG_DE25
+		update_map_pick = 0;   /* only a pick made on THIS page reaches --install */
+		if (update_d_done)
+		{
+			if (menu || select)
+			{
+				update_d_done = 0;
+				menustate = MENU_BIGMIG_UPDATE_START;
+				menusub = 0;
+			}
+			break;
+		}
+#endif
 		if (menu || (select && !menusub))
 		{
 			menustate = MENU_BIGMIG_MAIN1;
 			menusub = 16;
 		}
+#ifndef BIGMIG_DE25
+		else if (select && bigmig_update_get()->map_ask && menusub >= 1 && menusub <= 4)
+		{
+			update_map_pick = (char)('a' + menusub - 1);   /* 1 = a, 2 = b, 3 = c, 4 = d (the guest disk only) */
+			menustate = MENU_BIGMIG_UPDATE_RUN;
+		}
+		else if (select && bigmig_update_get()->map_ask)
+		{
+		}
+#endif
 		else if (select && menusub == 1)
 		{
 			menustate = MENU_BIGMIG_UPDATE_RUN;
@@ -2096,11 +2197,24 @@
 			video_chvt(2);
 			video_fb_enable(1);
 			vga_nag();
+#ifndef BIGMIG_DE25
+			char upd_map[48] = "";
+			if (update_map_pick >= 'a' && update_map_pick <= 'd')
+				snprintf(upd_map, sizeof(upd_map), "export BIGMIG_MAP_CONFIRM=%c\n", update_map_pick);
+			update_map_ran = update_map_pick;   /* RUN2 needs to know a (d) ran */
+			update_map_pick = 0;
+			snprintf(upd_cmd, sizeof(upd_cmd),
+			         "#!/bin/bash\nexport LC_ALL=en_US.UTF-8\nexport HOME=/root\n%s"
+			         "cd \"$(dirname \"%s\")\"\n\"%s\" --install\nEXITSTATUS=$?\n"
+			         "echo\necho \"Press any key to continue\"\nexit $EXITSTATUS\n",
+			         upd_map, BIGMIG_UPDATE_SCRIPT, BIGMIG_UPDATE_SCRIPT);
+#else
 			snprintf(upd_cmd, sizeof(upd_cmd),
 			         "#!/bin/bash\nexport LC_ALL=en_US.UTF-8\nexport HOME=/root\n"
 			         "cd \"$(dirname \"%s\")\"\n\"%s\" --install\nEXITSTATUS=$?\n"
 			         "echo\necho \"Press any key to continue\"\nexit $EXITSTATUS\n",
 			         BIGMIG_UPDATE_SCRIPT, BIGMIG_UPDATE_SCRIPT);
+#endif
 			unlink("/tmp/script");
 			FileSave("/tmp/script", upd_cmd, strlen(upd_cmd));
 			ttystatus = 0;
@@ -2148,6 +2262,11 @@
 				OsdEnable(DISABLE_KEYBOARD);
 				menustate = MENU_BIGMIG_UPDATE_START;
 				menusub = 0;
+#ifndef BIGMIG_DE25
+				update_d_done = update_map_ran == 'd' && WIFEXITED(ttystatus) && !WEXITSTATUS(ttystatus);
+				update_map_ran = 0;
+				if (update_d_done) menustate = MENU_BIGMIG_UPDATE_RESULT;
+#endif
 			}
 		}
 		break;
