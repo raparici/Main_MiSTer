@@ -67,6 +67,8 @@ void bigmig_io_init(void);     /* user_io: init starts, before anything resets t
 #endif
 void bigmig_core_init(void);   /* user_io: the core has just been loaded */
 void bigmig_poll(void);        /* user_io: the per-round machine poll     */
+void bigmig_rtc_reset(void);
+void bigmig_send_keycode(unsigned short key, int press);   /* user_io: BigMig's Amiga key path */
 
 int  amiga_get_adjust(void);
 void amiga_set_adjust(char n);

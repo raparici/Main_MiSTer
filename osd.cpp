@@ -39,6 +39,7 @@ as rotated copies of the first 128 entries.  -- AMR
 #include <stdio.h>
 
 #include "osd.h"
+#include "cfg.h"
 #include "spi.h"
 
 #include "charrom.h"
@@ -439,6 +440,27 @@ void OsdDrawLogo(int row)
 	}
 }
 
+void OsdDrawBitmapRow(unsigned char n, const unsigned char *cols, int width)
+{
+	osd_start(n);
+	if (n < osd_size)
+	{
+		draw_title(&titlebuffer[(osd_size - 1 - n) * 8]);
+	}
+	else
+	{
+		memset(&osdbuf[osdbufpos], 0, 22);
+		osdbufpos += 22;
+	}
+
+	const int area = OSDLINELEN - 22;
+	const int left = (area - width) / 2;
+	for (int x = 0; x < area; x++)
+	{
+		osdbuf[osdbufpos++] = (x >= left && x < left + width) ? cols[x - left] : 0;
+	}
+}
+
 #define INFO_MAXW 32
 #define INFO_MAXH 16
 
@@ -517,6 +539,34 @@ void OsdClear(void)
 	memset(osdbuf, 0, 16 * 256);
 }
 
+int OsdGetRotation(bool scaled)
+{
+	if (cfg.osd_rotate != 3) return cfg.osd_rotate;
+	return (scaled || !is_arcade()) ? 0 : arcade_get_direction();
+}
+
+static void osd_enable(uint8_t cmd, uint16_t x, uint16_t y, uint16_t width, uint16_t height)
+{
+	const int target = OsdTarget();
+
+	for (int t = OSD_HDMI; t <= OSD_VGA; t <<= 1)
+	{
+		if (!(target & t)) continue;
+
+		int rot = OsdGetRotation(t == OSD_HDMI);
+		EnableOsd_on(t);
+		spi_osd_cmd_cont(cmd);
+		spi_w(x);
+		spi_w(y);
+		spi_w(width);
+		spi_w(height);
+		spi_w((rot == 1) ? 3 : (rot == 2) ? 1 : 0);
+		DisableOsd();
+	}
+
+	EnableOsd_on(target);
+}
+
 // enable displaying of OSD
 void OsdEnable(unsigned char mode)
 {
@@ -525,29 +575,13 @@ void OsdEnable(unsigned char mode)
 #ifdef MISTER_DE25
 	if (osd_wants_highres()) osd_assert_highres();
 #endif
-	spi_osd_cmd(OSD_CMD_ENABLE | mode);
+	osd_enable(OSD_CMD_ENABLE | mode, 0, 0, 0, 0);
 }
 
 void InfoEnable(int x, int y, int width, int height)
 {
 	user_io_osd_key_enable(0);
-	spi_osd_cmd_cont(OSD_CMD_ENABLE | OSD_INFO);
-	spi_w(x);
-	spi_w(y);
-	spi_w(width);
-	spi_w(height);
-	DisableOsd();
-}
-
-void OsdRotation(uint8_t rotate)
-{
-	spi_osd_cmd_cont(OSD_CMD_DISABLE);
-	spi_w(0);
-	spi_w(0);
-	spi_w(0);
-	spi_w(0);
-	spi_w(rotate);
-	DisableOsd();
+	osd_enable(OSD_CMD_ENABLE | OSD_INFO, x, y, width, height);
 }
 
 // disable displaying of OSD

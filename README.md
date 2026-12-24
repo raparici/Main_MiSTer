@@ -8,6 +8,8 @@ If you're a human looking for the wiki, that's [here](https://github.com/MiSTer-
 
 To compile this application, read more about that [here](https://mister-devel.github.io/MkDocs_MiSTer/developer/mistercompile/#general-prerequisites-for-arm-cross-compiling)
 
+This version has been modified to add support for MiSTer Floppy, SCP and IPF support - see https://mister.robsmithdev.co.uk
+
 ## Hybrid cores
 
 A hybrid core runs part of the machine on one of the board's ARM cores, beside the FPGA, and needs Main's help to

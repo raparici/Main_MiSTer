@@ -79,6 +79,7 @@ typedef struct {
 	char preset_default[1023];
 	char player_controller[6][8][256];
 	char controller_deadzone[32][256];
+	uint8_t dpad_threshold;
 	uint8_t rumble;
 	uint8_t wheel_force;
 	uint16_t wheel_range;
@@ -109,11 +110,13 @@ typedef struct {
 	char autofire_rates[3072];
 	uint8_t autofire_on_directions;
 	char screenshot_image_format[16];
+	uint8_t screenshot_info;
 	uint16_t xbe2_shift;
 	uint8_t spd_quirk;
 	uint16_t hdmi_off;
 	uint32_t keyboard_as_joystick[256];
 	uint8_t sanity_check;
+	uint8_t remember_last_core;
 #ifdef MISTER_DE25
 	char bigmig_dtb[1024];   // support/bigmig/ (DE25): the synthetic DTB handed to Emu68; empty = the loader's default
 	uint8_t fan_mode;            // 0 = leave the controller alone, 1 = automatic curve, 2 = fixed duty
@@ -132,8 +135,12 @@ extern cfg_t cfg;
 //// functions ////
 void cfg_parse();
 void cfg_print();
+#define CFG_ALT_MAX 64
+#define CFG_INI_DIR "INI"
 const char* cfg_get_name(uint8_t alt);
+int cfg_get_count();
 const char* cfg_get_label(uint8_t alt);
+const char* cfg_get_short_name(uint8_t alt);
 bool cfg_has_video_sections();
 
 void cfg_error(const char *fmt, ...);

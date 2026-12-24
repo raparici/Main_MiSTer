@@ -612,6 +612,8 @@ static int lg_adopt(bigmig_legacy_cfgTYPE *lg, int size, bigmig_configTYPE *out)
 		printf("[bigmig-cfg] migrated pre-merge layout (size %d)\n", size);
 	}
 
+	if (size == BIGMIG_LG_SIZE_STOCK || size == BIGMIG_LG_SIZE_STOCK_NOA2065) lg->cpu &= 0x3f;
+
 	/* the CPU byte: bit5 -> bit6, then upstream's own repair of the reserved type value 2 */
 	lg->cpu = lg_migrate_cpu(lg->cpu);
 	if ((lg->cpu & 0x03) == 0x02) lg->cpu |= 0x01;
@@ -1094,7 +1096,7 @@ void bigmig_reset()
 		emu68_stop();
 	}
 	ApplyConfiguration(1);
-	user_io_rtc_reset();
+	bigmig_rtc_reset();   /* upstream dropped user_io_rtc_reset (minimig_rtc_reset is Minimig's private timer) */
 	bigmig_share_reset();
 }
 

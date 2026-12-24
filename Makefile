@@ -79,7 +79,7 @@ ifeq ($(TARGET),de25)
 # DE25: the prebuilt ARMv7 Imlib2 / bluetooth libraries do not link on aarch64; de25/de25_imlib2_null.c stands in for Imlib2.
 IMLIB2_LIB  =
 else
-IMLIB2_LIB  = -Llib/imlib2 -lfreetype -lbz2 -lpng16 -lz -lImlib2
+IMLIB2_LIB  = -Llib/imlib2 -lfreetype -lbz2 -lpng16 -lz -lImlib2 -ldl
 endif
 
 OBJ	= $(C_SRC:%.c=$(BUILDDIR)/%.c.o) $(CPP_SRC:%.cpp=$(BUILDDIR)/%.cpp.o) $(IMG:%.png=$(BUILDDIR)/%.png.o)

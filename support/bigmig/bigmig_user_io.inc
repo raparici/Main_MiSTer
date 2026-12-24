@@ -32,6 +32,108 @@ void bigmig_name_forget(void)
 }
 #endif
 
+#define BIGMIG_KBD_FIFO_SIZE  16   // must be power of 2
+static unsigned short bm_kbd_fifo[BIGMIG_KBD_FIFO_SIZE];
+static unsigned char bm_kbd_fifo_r = 0, bm_kbd_fifo_w = 0;
+static long bm_kbd_timer = 0;
+static char bm_caps_lock_toggle = 0;
+
+static void bm_kbd_fifo_send(uint32_t code)
+{
+	spi_uio_cmd8((code&OSD) ? UIO_KBD_OSD : UIO_KEYBOARD, code & 0xff);
+	bm_kbd_timer = GetTimer(10);  // next key after 10ms earliest
+}
+
+static void bm_kbd_fifo_enqueue(unsigned short code)
+{
+	// if fifo full just drop the value. This should never happen
+	if (((bm_kbd_fifo_w + 1)&(BIGMIG_KBD_FIFO_SIZE - 1)) == bm_kbd_fifo_r)
+		return;
+
+	// store in queue
+	bm_kbd_fifo[bm_kbd_fifo_w] = code;
+	bm_kbd_fifo_w = (bm_kbd_fifo_w + 1)&(BIGMIG_KBD_FIFO_SIZE - 1);
+}
+
+// send pending bytes if timer has run up
+static void bm_kbd_fifo_poll()
+{
+	// timer enabled and runnig?
+	if (bm_kbd_timer && !CheckTimer(bm_kbd_timer))
+		return;
+
+	bm_kbd_timer = 0;  // timer == 0 means timer is not running anymore
+
+	if (bm_kbd_fifo_w == bm_kbd_fifo_r)
+		return;
+
+	bm_kbd_fifo_send(bm_kbd_fifo[bm_kbd_fifo_r]);
+	bm_kbd_fifo_r = (bm_kbd_fifo_r + 1)&(BIGMIG_KBD_FIFO_SIZE - 1);
+}
+
+void bigmig_rtc_reset(void)
+{
+	rtc_timer = 0;
+}
+
+void bigmig_send_keycode(unsigned short key, int press)
+{
+	if (press > 1) return;
+
+	uint32_t code = get_amiga_code(key);
+	if (code == NONE) return;
+
+	if (code & CAPS_TOGGLE)
+	{
+		if (press)
+		{
+			// send alternating make and break codes for caps lock
+			if(bm_caps_lock_toggle) code |= 0x80;
+			bm_caps_lock_toggle ^= HID_LED_CAPS_LOCK;
+			user_io_set_kbd_led(HID_LED_CAPS_LOCK, bm_caps_lock_toggle);
+		}
+		else
+		{
+			return;
+		}
+	}
+	else
+	{
+		// amiga has "break" marker in msb
+		if (!press) code |= 0x80;
+	}
+
+	code &= 0xff;
+	if (amiga_get_adjust())
+	{
+		if (code == 0x44)
+		{
+			amiga_set_adjust(0);
+			res_timer = 0;
+			return;
+		}
+
+		if (code == 0x45)
+		{
+			Info("Canceled");
+			res_timer = 0;
+			amiga_set_adjust(2);
+			return;
+		}
+		code |= OSD;
+	}
+
+	// send immediately if possible
+	if (CheckTimer(bm_kbd_timer) && (bm_kbd_fifo_w == bm_kbd_fifo_r))
+	{
+		bm_kbd_fifo_send(code);
+	}
+	else
+	{
+		bm_kbd_fifo_enqueue(code);
+	}
+}
+
 void bigmig_poll(void)
 {
 	//HDD & FDD query
@@ -51,13 +153,13 @@ void bigmig_poll(void)
 	if (sd_req & 0x0100) ide_cdda_send_sector();
 	UpdateDriveStatus();
 
-	kbd_fifo_poll();
+	bm_kbd_fifo_poll();   /* BigMig's own FIFO (above) */
 
 	if (!rtc_timer || CheckTimer(rtc_timer))
 	{
 		// Update once per minute should be enough
 		rtc_timer = GetTimer(60000);
-		send_rtc(1);
+		user_io_send_rtc(1);   /* upstream renamed send_rtc */
 	}
 
 	bigmig_wake_main_round();

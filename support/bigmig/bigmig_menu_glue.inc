@@ -5,6 +5,8 @@
 
 /* BigMig: the OSD glue menu.cpp includes (its static state reached by the BigMig pages). */
 
+extern unsigned char drives;
+
 #define HELPTEXT_BIGMIG_DRIVES  (HELPTEXT_CLEAR + 1)
 #define HELPTEXT_BIGMIG_SYSTEM  (HELPTEXT_CLEAR + 2)
 #define HELPTEXT_BIGMIG_EMU68   (HELPTEXT_CLEAR + 3)

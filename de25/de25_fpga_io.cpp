@@ -308,6 +308,7 @@ static void core_name_of(const char *name, char *core, size_t size)
 int fpga_load_rbf(const char *name, const char *cfg, const char *xml)
 {
 	OsdDisable();                                                        // upstream's first statement
+	if (!name) name = "menu.rbf";   // NULL = the menu core
 
 	if (cfg && cfg[0])
 		printf("fpga_load_rbf: a multiboot configuration (%s) is not supported on the DE25 -- ignored\n", cfg);
