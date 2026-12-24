@@ -371,6 +371,8 @@ static void wb_start(void)
 	CPU_ZERO(&set);
 	CPU_SET(0, &set);
 	pthread_attr_setaffinity_np(&attr, sizeof(set), &set);
+#else
+	bm25_attr_a55(&attr);
 #endif
 	struct sched_param sp;
 	memset(&sp, 0, sizeof(sp));
