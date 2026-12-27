@@ -1431,6 +1431,34 @@ uint32_t get_key_mod()
 	return modifier & MODMASK;
 }
 
+#ifdef BIGMIG_DE25   /* the DE10 keeps its input path as it is until it has run this on its own card */
+static void input_drop_stale_modifiers()
+{
+	static const uint16_t mod_keys[] = { KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT, KEY_LEFTMETA,
+	                                     KEY_RIGHTCTRL, KEY_RIGHTSHIFT, KEY_RIGHTALT, KEY_RIGHTMETA };
+	const uint32_t held = modifier & MODMASK;
+	if (!held) return;
+
+	uint32_t live = 0;
+	for (int i = 0; i < NUMDEV; i++)
+	{
+		if (pool[i].fd < 0) continue;
+		unsigned char keys[(KEY_MAX + 1 + 7) / 8] = {};
+		if (ioctl(pool[i].fd, EVIOCGKEY(sizeof(keys)), keys) < 0) continue;
+		for (uint16_t k : mod_keys) if (test_bit(k, keys)) live |= get_ps2_code(k) & MODMASK;
+		if (cfg.key_menu_as_rgui && test_bit(KEY_COMPOSE, keys)) live |= RGUI;
+	}
+
+	const uint32_t stale = held & ~live;
+	if (!stale) return;
+
+	printf("input: modifiers 0x%04X held by a device that is gone -- released (still held: 0x%04X)\n", stale, held & live);
+	for (uint16_t k : mod_keys) if (get_ps2_code(k) & stale) user_io_kbd(k, 0);
+	modifier &= ~stale;   // the next key event re-evaluates the reset combo from this
+	user_io_check_reset((modifier & MODMASK) >> 8, cfg.reset_combo);
+}
+#endif
+
 #define FFB_CAP_AUTOC 0x80
 
 devInput input[NUMDEV] = {};
@@ -5569,6 +5597,9 @@ int input_test(int getchar)
 			}
 			unflag_players();
 		}
+#ifdef BIGMIG_DE25
+		input_drop_stale_modifiers();
+#endif
 		cur_leds |= 0x80;
 		state++;
 	}
