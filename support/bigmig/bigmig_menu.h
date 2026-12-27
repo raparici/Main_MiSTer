@@ -10,7 +10,6 @@
 
 #include "bigmig_config.h"
 
-/* ---- the OSD tables BigMig's pages index ---- */
 extern const char *config_emu68_mode_msg[];
 extern const char *config_jit_mode_msg[BIGMIG_JITCACHE_CODE_COUNT];   /* indexed by the CODE; a missing/extra entry fails to compile */
 extern const char *config_jit_depth_msg[];

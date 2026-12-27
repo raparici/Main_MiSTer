@@ -348,7 +348,7 @@ static long amp_cpuclk(struct bigmig_amp_cpuclk __user *uarg)
 		return -EFAULT;
 	if (c.mhz != 0 && c.mhz != 1400 && c.mhz != 1600 && c.mhz != 1800)
 		return -EINVAL;
-	if (c.flags & ~BIGMIG_AMP_CPUCLK_VALIDATE)
+	if (c.flags & ~(BIGMIG_AMP_CPUCLK_VALIDATE | BIGMIG_AMP_CPUCLK_DSU_MASK))
 		return -EINVAL;
 	if (c.mhz && !(c.flags & BIGMIG_AMP_CPUCLK_VALIDATE)) {
 		cpu = mpidr_to_linux_cpu(emu68_mpidr);
@@ -359,14 +359,16 @@ static long amp_cpuclk(struct bigmig_amp_cpuclk __user *uarg)
 			return -EBUSY;
 		}
 	}
-	arm_smccc_smc(BM25_SIP_SMC_A76_CLOCK, c.mhz, c.flags, 0, 0, 0, 0, 0, &res);
+	arm_smccc_smc(BM25_SIP_SMC_A76_CLOCK, c.mhz, c.flags & BIGMIG_AMP_CPUCLK_VALIDATE,
+		      c.flags >> BIGMIG_AMP_CPUCLK_DSU_SHIFT, 0, 0, 0, 0, &res);
 	c.smc_status = (s32)res.a0;
 	c.mhz_now = (u32)res.a1;
 	c.dsu_mhz = (u32)res.a2;
 	c.lock_ticks = (u32)res.a3;
 	if (c.mhz)
-		pr_info("bigmig_amp: cpuclk %u MHz%s: status %ld, A76 %lu MHz, DSU %lu MHz, relock %lu ticks\n",
-			c.mhz, (c.flags & BIGMIG_AMP_CPUCLK_VALIDATE) ? " (validate)" : "",
+		pr_info("bigmig_amp: cpuclk %u MHz DSU %u%s: status %ld, A76 %lu MHz, DSU %lu MHz, relock %lu ticks\n",
+			c.mhz, c.flags >> BIGMIG_AMP_CPUCLK_DSU_SHIFT,
+			(c.flags & BIGMIG_AMP_CPUCLK_VALIDATE) ? " (validate)" : "",
 			(long)res.a0, res.a1, res.a2, res.a3);
 	if (copy_to_user(uarg, &c, sizeof(c)))
 		return -EFAULT;

@@ -1310,7 +1310,10 @@ static int      g_reset_arm_extra = 0;
 #define BM25_FEAT_BOOTARGS  (EMU68_FEAT_FPU_OFF | EMU68_FEAT_JIT_DEPTH_MASK | EMU68_FEAT_CCR_SCAN_MASK \
                             | EMU68_FEAT_DBF_SLOWDOWN | EMU68_FEAT_CHIP_SLOW_MASK | EMU68_FEAT_BLITWAIT \
                             | EMU68_FEAT_CACR_POLICY_MASK)
-#define BM25_FEAT2_BOOTARGS (EMU68_FEAT2_A3D_WAIT_EXACT | EMU68_FEAT2_A3D_FLIP_VSYNC)
+/* The same for feats2: the main page's " 3D GPU Wait" row (bit 17) travels as the bootarg bm25_a3d_exact, the
+   " 3D VSync" row (bit 18) as bm25_a3dflip_beam and the Emu68 page's " PPC" row (bit 20) as bm25_cpu3=ppc, so a
+   change of any of them waits for the relaunch too. */
+#define BM25_FEAT2_BOOTARGS (EMU68_FEAT2_A3D_WAIT_EXACT | EMU68_FEAT2_A3D_FLIP_VSYNC | EMU68_FEAT2_PPC)
 
 #define BM25_FEAT_LIVE_DE25 (EMU68_FEAT_JIT_DEPTH_MASK | EMU68_FEAT_CCR_SCAN_MASK | EMU68_FEAT_DBF_SLOWDOWN \
                             | EMU68_FEAT_CHIP_SLOW_MASK | EMU68_FEAT_BLITWAIT)
@@ -1336,8 +1339,11 @@ void emu68_set_features(int fpu_off, int ommx_on, int cpu_model,
                         int rtg_off, int ahi_off, int jitstats_off, int chip_compat,
                         int jit_depth, int dbf_slow, int chip_slow, int ccr_scan_idx,
                         int cacr_policy, int nocache_depth_idx, int blitwait, int lcnt, int fp_resident_off,
-                        int blt_pace_code, int inloop_off, int dtree_on, int a3d_wait_exact, int a3d_flip_vsync)
+                        int blt_pace_code, int inloop_off, int dtree_on, int a3d_wait_exact, int a3d_flip_vsync,
+                        int ppc_on)
 {
+	/* Clamps and packing byte-for-byte the DE10's (emu68_loader.cpp emu68_set_features); the
+	   reasons for each are there. + feats2 bit 18, the 3D VSync row, and bit 20, the PPC row. */
 	if (lcnt < 0 || lcnt > 15) lcnt = 0;
 	g_feats2 = ((uint32_t)lcnt & EMU68_FEAT2_LCNT_MASK) << EMU68_FEAT2_LCNT_SHIFT;
 	if (blt_pace_code < 0 || blt_pace_code > 255) blt_pace_code = (int)EMU68_BLTPACE_TUNED;
@@ -1346,6 +1352,7 @@ void emu68_set_features(int fpu_off, int ommx_on, int cpu_model,
 	if (dtree_on) g_feats2 |= EMU68_FEAT2_DTREE_ON;
 	if (a3d_wait_exact) g_feats2 |= EMU68_FEAT2_A3D_WAIT_EXACT;
 	if (a3d_flip_vsync) g_feats2 |= EMU68_FEAT2_A3D_FLIP_VSYNC;
+	if (ppc_on) g_feats2 |= EMU68_FEAT2_PPC;
 	if (cacr_policy < 0 || cacr_policy > 3) cacr_policy = EMU68_CACR_IGNORE;
 	if (nocache_depth_idx < 0 || nocache_depth_idx > 15) nocache_depth_idx = 0;
 	if (ccr_scan_idx < 0 || ccr_scan_idx > 7) ccr_scan_idx = 0;
@@ -1407,6 +1414,7 @@ static void bm25_dtb_bootargs(uint8_t *d, size_t n)
 	if (g_feats & EMU68_FEAT_AHI_OFF) BM25_ARG("bm25_noahi ");
 	if (g_feats2 & EMU68_FEAT2_A3D_WAIT_EXACT) BM25_ARG("bm25_a3d_exact ");
 	if (g_feats2 & EMU68_FEAT2_A3D_FLIP_VSYNC) BM25_ARG("bm25_a3dflip_beam ");
+	if (g_feats2 & EMU68_FEAT2_PPC) BM25_ARG("bm25_cpu3=ppc ");   /* the PPC row (Ruben Aparicio (@raparici)) */
 	if (!(g_feats & EMU68_FEAT_OMMX_DECODE)) BM25_ARG("bm25_noommx2 ");
 	if (g_feats & EMU68_FEAT_CHIP_COMPAT) BM25_ARG("bm25_nochipmirror ");
 #undef BM25_ARG
@@ -1834,6 +1842,12 @@ int emu68_load_and_start(const char *img_path, const char *kick_path)
 			g_staged_kick_mtime = kick.mtime;
 			emu68_log("START: healthy on cpu%d (MPIDR 0x%lx)", core_no, BM25_EMU68_MPIDR);
 			emu68_popup_ok(BIGMIG_EMU68_NAME " started (core #%d)", core_no);
+			/* With the Turbo Blitter ON (the default) every guest start says so, queued right behind the line above
+			   (InfoQueued plays them one after the other), so a user whose demo breaks knows where to look; a Reset and a
+			   config load relaunch the guest through here too.  Nothing when OFF.  The core already has the bit:
+			   ApplyConfiguration pushed ext_cfg before this launch. */
+			if (bigmig_turbo_blit_on(bigmig_get_extcfg()))
+				emu68_popup_ok("Turbo Blitter ON");
 			took = 0;   /* it is Emu68's now; emu68_stop gives it back */
 			goto out;
 		}

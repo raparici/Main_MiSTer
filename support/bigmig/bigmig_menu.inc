@@ -105,7 +105,7 @@
 			m = 4;
 
 			strcpy(s,      " Joystick Swap:          ");
-			strcat(s, (bigmig_config.autofire & 0x8) ? " On" : "Off");
+			strcat(s, (bigmig_config.autofire & 0x8) ? BM_OSD_VAL(" On", " ON") : BM_OSD_VAL("Off", "OFF"));
 			MenuWrite(m++, s, menusub == 6, 0);
 
 			MenuWrite(m++, " Drives                    \x16", menusub == 7, 0);
@@ -531,7 +531,11 @@
 		helptext_idx = HELPTEXT_BIGMIG_EMU68;
 		helptexts[HELPTEXT_BIGMIG_EMU68] = bigmig_helptext_emu68;
 #ifdef BIGMIG_DE25
-		menumask = 0x2FF;
+		/* DE25 (Ruben Aparicio (@raparici)): " M68K Mode", then the " PPC" row (Emu68's PowerPC on cpu3) at index 1;
+		   JIT Settings .. Chip Cache are 2 .. 8, Reset 9 (bit 0x200, set only at its row), Back 10.  The writes into
+		   this page are `menusub = 0` (M68K Mode) and `menusub = 2` ("JIT Settings", from the JIT page). */
+		menumask = 0x5FF;   /* 10 selectable: M68K Mode .. Chip Cache, and Back; bit 9 (Reset) is set below
+		                       only while a reset is pending, so the cursor cannot reach a row the page did not draw. */
 #else
 		menumask = 0x5FF;
 #endif
@@ -544,7 +548,11 @@
 
 		m = 0;
 		OsdWrite(m++, "", 0, 0);
+#ifdef BIGMIG_DE25
+		strcpy(s, " M68K Mode : ");   /* 13 glyphs, the colon column kept */
+#else
 		strcpy(s, " Mode      : ");
+#endif
 		strcat(s, config_emu68_mode_msg[emu68_mode_idx(bigmig_config.cpu_model)]);
 #ifndef BIGMIG_DE25
 		if (emu68_mode_idx(bigmig_config.cpu_model) == 1) strcat(s, " (Default)");
@@ -552,32 +560,67 @@
 #ifdef BIGMIG_DE25
 #endif
 		OsdWrite(m++, s, menusub == 0, 0);
-		snprintf(s, sizeof(s), " JIT Settings %-13.13s\x16", bigmig_jit_preset_short(bigmig_jit_preset_idx()));
+#ifdef BIGMIG_DE25
+		/* PPC: OFF (Default) / ON, always drawn, saved with the config slot.  Not live: the row publishes feats2 bit 20,
+		   which arms the Reset row; the launch turns it into bm25_cpu3=ppc.  A DE25-only row: plain literals. */
+		strcpy(s, " PPC       : ");
+		strcat(s, bigmig_config.ppc_on == 1u ? "ON" : "OFF (Default)");
 		OsdWrite(m++, s, menusub == 1, 0);
+#endif
+		snprintf(s, sizeof(s), " JIT Settings %-13.13s\x16", bigmig_jit_preset_short(bigmig_jit_preset_idx()));
+#ifdef BIGMIG_DE25
+		OsdWrite(m++, s, menusub == 2, 0);
+#else
+		OsdWrite(m++, s, menusub == 1, 0);
+#endif
 		strcpy(s, " 68882     : ");
 		strcat(s, bigmig_config.cpu_model
 		            ? (bigmig_config.cpu_model == 2 ? "ON (68060+)" : "ON (68040)")
 		            : (bigmig_config.fpu_off ? "OFF" : "ON"));
+#ifdef BIGMIG_DE25
+		OsdWrite(m++, s, menusub == 3, 0);
+#else
 		OsdWrite(m++, s, menusub == 2, 0);
+#endif
 		strcpy(s, " FPU ROM   : ");
 		strcat(s, (bigmig_config.cpu_model && !bigmig_config.fp_resident_off) ? "ON" : "OFF");
+#ifdef BIGMIG_DE25
+		OsdWrite(m++, s, menusub == 4, 0);
+#else
 		OsdWrite(m++, s, menusub == 3, 0);
+#endif
 		strcpy(s, " OMMX      : ");
 		strcat(s, bigmig_config.ommx_on ? "ON (Default)" : "OFF");
+#ifdef BIGMIG_DE25
+		OsdWrite(m++, s, menusub == 5, 0);
+#else
 		OsdWrite(m++, s, menusub == 4, 0);
+#endif
 		strcpy(s, " Host Speed: ");
 		strcat(s, bigmig_host_speed_label(bigmig_host_speed_idx()));
+#ifdef BIGMIG_DE25
+		OsdWrite(m++, s, menusub == 6, 0);
+#else
 		OsdWrite(m++, s, menusub == 5, 0);
+#endif
 		strcpy(s, " Chip Speed: ");
 #ifdef BIGMIG_DE25
 		strcat(s, bigmig_config.chip_compat ? "Compat" : "Fast (mirror)");
 #else
 		strcat(s, bigmig_config.chip_compat ? "Compat (68000)" : "Fast (AGA)");
 #endif
+#ifdef BIGMIG_DE25
+		OsdWrite(m++, s, menusub == 7, 0);
+#else
 		OsdWrite(m++, s, menusub == 6, 0);
+#endif
 		strcpy(s, " Chip Cache: ");
 		strcat(s, bigmig_config.dcache_off ? "OFF" : "ON");
+#ifdef BIGMIG_DE25
+		OsdWrite(m++, s, menusub == 8, 0);
+#else
 		OsdWrite(m++, s, menusub == 7, 0);
+#endif
 #ifndef BIGMIG_DE25
 		strcpy(s, " MMU       : ");
 		{
@@ -595,12 +638,12 @@
 		if (emu68_reset_pending())
 		{
 #ifdef BIGMIG_DE25
-			menumask |= 0x100u;
-			OsdWrite(m++, " Reset (apply changes)", menusub == 8, 0);
+			menumask |= 0x200u;
+			OsdWrite(m++, " Reset (apply changes)", menusub == 9, 0);
 		}
 
 		for (int i = m; i < OsdGetSize() - 1; i++) OsdWrite(i, "", 0, 0);
-		OsdWrite(OsdGetSize() - 1, STD_BACK, menusub == 9, 0);
+		OsdWrite(OsdGetSize() - 1, STD_BACK, menusub == 10, 0);
 #else
 			menumask |= 0x200u;
 			OsdWrite(m++, " Reset (apply changes)", menusub == 9, 0);
@@ -636,12 +679,31 @@
 #endif
 				menustate = MENU_BIGMIG_EMU68A9_1;
 			}
+#ifdef BIGMIG_DE25
 			else if (menusub == 1)
+			{
+				/* PPC: OFF <-> ON (Enter, +/-): flip the byte, publish (feats2 bit 20), say when it applies.  Not live: the
+				   Reset row appears, and "Reset (apply changes)" relaunches Emu68 with bm25_cpu3=ppc.  The note is the page's
+				   ticker line (Info() draws nothing while a page is open). */
+				bigmig_config.ppc_on = bigmig_config.ppc_on == 1u ? 0u : 1u;
+				bigmig_feats_publish();
+				bigmig_page_note(MENU_BIGMIG_EMU68A9_1, bigmig_config.ppc_on ? "PPC: ON after Reset"
+				                                                             : "PPC: OFF after Reset", 2500);
+				menustate = MENU_BIGMIG_EMU68A9_1;
+			}
+			else if (menusub == 2)
+#else
+			else if (menusub == 1)
+#endif
 			{
 				menustate = MENU_BIGMIG_JIT1;
 				menusub = 0;
 			}
+#ifdef BIGMIG_DE25
+			else if (menusub == 3)
+#else
 			else if (menusub == 2)
+#endif
 			{
 				if (bigmig_config.cpu_model)
 					Info(bigmig_config.cpu_model == 2 ? "68060+: FPU always ON"
@@ -655,7 +717,11 @@
 				}
 				menustate = MENU_BIGMIG_EMU68A9_1;
 			}
+#ifdef BIGMIG_DE25
+			else if (menusub == 4)
+#else
 			else if (menusub == 3)
+#endif
 			{
 				if (!bigmig_config.cpu_model)
 					Info("68EC020 has no FPU: FPU ROM stays OFF", 2500);
@@ -668,7 +734,11 @@
 				}
 				menustate = MENU_BIGMIG_EMU68A9_1;
 			}
+#ifdef BIGMIG_DE25
+			else if (menusub == 5)
+#else
 			else if (menusub == 4)
+#endif
 			{
 				bigmig_config.ommx_on = !bigmig_config.ommx_on;
 				bigmig_feats_publish();
@@ -676,7 +746,11 @@
 				                            : "OMMX OFF after the next Reset", 2500);
 				menustate = MENU_BIGMIG_EMU68A9_1;
 			}
+#ifdef BIGMIG_DE25
+			else if (menusub == 6)
+#else
 			else if (menusub == 5)
+#endif
 			{
 				int n = bigmig_host_speed_count();
 				int i = (bigmig_host_speed_idx() + 1) % n;
@@ -695,7 +769,11 @@
 #endif
 				menustate = MENU_BIGMIG_EMU68A9_1;
 			}
+#ifdef BIGMIG_DE25
+			else if (menusub == 7)
+#else
 			else if (menusub == 6)
+#endif
 			{
 #ifdef BIGMIG_DE25
 				bigmig_config.chip_compat = !bigmig_config.chip_compat;
@@ -710,7 +788,11 @@
 #endif
 				menustate = MENU_BIGMIG_EMU68A9_1;
 			}
+#ifdef BIGMIG_DE25
+			else if (menusub == 8)
+#else
 			else if (menusub == 7)
+#endif
 			{
 				bigmig_config.dcache_off = !bigmig_config.dcache_off;
 				bigmig_ConfigCPU(bigmig_config.cpu);
@@ -725,13 +807,13 @@
 				menustate = MENU_BIGMIG_EMU68A9_1;
 			}
 #ifdef BIGMIG_DE25
-			else if (menusub == 8 && emu68_reset_pending())
+			else if (menusub == 9 && emu68_reset_pending())
 			{
 				menustate = MENU_NONE1;
 				OsdDisable();
 				bigmig_reset();
 			}
-			else if (menusub == 9)
+			else if (menusub == 10)
 			{
 				menustate = MENU_BIGMIG_MAIN1;
 				menusub = 8;
@@ -1130,11 +1212,19 @@
 			else if (menusub == 12)
 			{
 				menustate = MENU_BIGMIG_EMU68A9_1;
+#ifdef BIGMIG_DE25
+				menusub = 2;
+#else
 				menusub = 1;
+#endif
 			}
 		}
 		if (menu) menustate = MENU_NONE1;
+#ifdef BIGMIG_DE25
+		else if (back || left) { menustate = MENU_BIGMIG_EMU68A9_1; menusub = 2; }
+#else
 		else if (back || left) { menustate = MENU_BIGMIG_EMU68A9_1; menusub = 1; }
+#endif
 		break;
 
 #ifdef BIGMIG_DE25
@@ -1188,8 +1278,8 @@
 			{
 				bigmig_config.a3d_flip_vsync = bigmig_config.a3d_flip_vsync ? 0u : 1u;
 				bigmig_feats_publish();
-				bigmig_page_note(MENU_BIGMIG_3DX2_1, bigmig_config.a3d_flip_vsync ? "3D VSync: On after Reset"
-				                                                                  : "3D VSync: Off after Reset", BIGMIG_NOTE_MS);
+				bigmig_page_note(MENU_BIGMIG_3DX2_1, bigmig_config.a3d_flip_vsync ? "3D VSync: ON after Reset"
+				                                                                  : "3D VSync: OFF after Reset", BIGMIG_NOTE_MS);
 				menustate = MENU_BIGMIG_3DX2_1;
 			}
 			else if (menusub == 2 && select)
@@ -1206,27 +1296,21 @@
 		helptext_idx = HELPTEXT_BIGMIG_SYSTEM;
 		menumask = 0x7FF;
 		if (bigmig_config.rtg_off) menumask &= ~0x10u;
-#ifndef BIGMIG_DE25
 		menumask = ((menumask & ~1u) << 1) | (menumask & 1u) | 2u;
-#endif
 		OsdSetTitle("System");
 		parentstate = menustate;
 
 		m = 0;
 		OsdWrite(m++, "", 0, 0);
-#ifndef BIGMIG_DE25
 		{
 		const uint32_t bmsys_vis = menusub;
 		const uint32_t menusub = bmsys_vis == 0 ? 0u : bmsys_vis == 1 ? 99u : bmsys_vis - 1u;
-#endif
 		strcpy(s, " Chipset  : ");
 		strcat(s, bigmig_chipset_msg[(bigmig_config.chipset >> 2) & 7]);
 		OsdWrite(m++, s, menusub == 0, 0);
-#ifndef BIGMIG_DE25
 		strcpy(s, " Turbo Blitter: ");
 		strcat(s, bigmig_turbo_blit_on(bigmig_get_extcfg()) ? "ON (Default)" : "OFF");
 		OsdWrite(m++, s, bmsys_vis == 1, 0);
-#endif
 		strcpy(s, " ChipRAM  : ");
 		strcat(s, bigmig_memory_chip_msg[bigmig_config.memory & 0x03]);
 		OsdWrite(m++, s, menusub == 1, 0);
@@ -1250,9 +1334,6 @@
 		}
 
 		OsdWrite(m++, "", 0, 0);
-#ifdef BIGMIG_DE25
-		OsdWrite(m++, " Zorro Boards", 0, 0);
-#endif
 		strcpy(s, " ZZ9000 RTG    : ");
 #ifdef BIGMIG_DE25
 		strcat(s, "ON (fixed)");
@@ -1290,9 +1371,7 @@
 
 		for (int i = m; i < OsdGetSize() - 1; i++) OsdWrite(i, "", 0, 0);
 		OsdWrite(OsdGetSize() - 1, STD_BACK, menusub == 10, 0);
-#ifndef BIGMIG_DE25
 		}
-#endif
 		bigmig_page_note_draw(MENU_BIGMIG_CHIPSET1);
 
 		menustate = MENU_BIGMIG_CHIPSET2;
@@ -1301,7 +1380,6 @@
 	case MENU_BIGMIG_CHIPSET2:
 		saved_menustate = MENU_BIGMIG_CHIPSET1;
 		if (bigmig_page_note_due(MENU_BIGMIG_CHIPSET1)) menustate = MENU_BIGMIG_CHIPSET1;
-#ifndef BIGMIG_DE25
 		if ((select || minus || plus) && menusub == 1)
 		{
 			bigmig_set_extcfg(bigmig_get_extcfg() ^ BIGMIG_EXTCFG_TURBO_BLIT);
@@ -1311,7 +1389,6 @@
 		const uint32_t bmsys_vis = menusub;
 		uint32_t menusub = bmsys_vis == 0 ? 0u : bmsys_vis == 1 ? 99u : bmsys_vis - 1u;
 		const uint32_t bmsys_in = menusub;
-#endif
 
 		if (select || minus || plus)
 		{
@@ -1454,10 +1531,8 @@
 #endif
 			}
 		}
-#ifndef BIGMIG_DE25
 		if (menusub != bmsys_in || menustate == MENU_BIGMIG_MAIN1) ::menusub = menusub;
 		}
-#endif
 
 		if (menu)
 		{
@@ -1501,7 +1576,7 @@
 		if (bigmig_config.ide_cfg & 1) menumask |= 0x1E;
 		OsdWrite(m++, "", 0, 0);
 		strcpy(s, " BigMig HDs Board  : ");
-		strcat(s, (bigmig_config.ide_cfg & 1) ? "On " : "Off");
+		strcat(s, (bigmig_config.ide_cfg & 1) ? BM_OSD_VAL("On ", "ON ") : BM_OSD_VAL("Off", "OFF"));
 		OsdWrite(m++, s, menusub == 0, 0);
 		OsdWrite(m++);
 
@@ -1520,7 +1595,7 @@
 		}
 
 		OsdWrite(m++);
-		sprintf(s, " Floppy Disk Turbo : %s", bigmig_config.floppy.speed ? "On" : "Off");
+		sprintf(s, " Floppy Disk Turbo : %s", bigmig_config.floppy.speed ? BM_OSD_VAL("On", "ON") : BM_OSD_VAL("Off", "OFF"));
 		OsdWrite(m++, s, menusub == 5, 0);
 		OsdWrite(m++);
 		OsdWrite(m++, " Disk changes apply on reset", 0, 1);
@@ -1630,10 +1705,41 @@
 		strcpy(s, " TV Standard   : ");
 		strcat(s, bigmig_config.chipset & BIGMIG_CHIPSET_NTSC ? "NTSC" : "PAL");
 		OsdWrite(m++, s, menusub == 0, 0);
+#ifdef BIGMIG_DE25
+		/* DE25 (Ruben Aparicio (@raparici)): the "Zero Lag" row at index 1 (strings: de25/de25_zerolag.h).  Greyed
+		   for "n/a" (a core without Genlock) and "n/a (DV)" (upstream forces vsync_adjust 0 and no VRR there); the
+		   ini's "Genlock (ini)" / "VRR (ini)" are locked but drawn normal, like the System page's FastRAM row (the
+		   OSD never overrides the ini).  The DE10 keeps the gap. */
+		{
+			int zl_grey = 0;
+			const char *zl_txt = video_zerolag_row_text(&zl_grey, NULL);   /* the ini rows are not greyed */
+			strcpy(s, DE25_ZL_ROW_LABEL);
+			strcat(s, zl_txt);
+			OsdWrite(m++, s, menusub == 1, zl_grey);
+			menumask |= 0x2u;
+		}
+#else
 		OsdWrite(m++, "", 0, 0);
+#endif
+#ifdef BIGMIG_DE25
+		/* The Zero Lag row only selects; while the selection differs from the value in
+		   effect, " Apply" takes index 2 here and "Video area by" is hidden (same index: menumask, the cursor walk and
+		   every back-link stay as they are).  Apply opens the Zero Lag page (WARNING, Back by default). */
+		if (de25_zl_apply_shown())
+		{
+			OsdWrite(m++, DE25_ZL_APPLY_ROW, menusub == 2, 0);
+		}
+		else
+		{
+			strcpy(s, " Video area by : ");
+			strcat(s, config_blank_msg[(bigmig_config.scanlines >> 6) & 3]);
+			OsdWrite(m++, s, menusub == 2, 0);
+		}
+#else
 		strcpy(s, " Video area by : ");
 		strcat(s, config_blank_msg[(bigmig_config.scanlines >> 6) & 3]);
 		OsdWrite(m++, s, menusub == 2, 0);
+#endif
 		strcpy(s, " Aspect Ratio  : ");
 		bigmig_config.scanlines = (get_ar_name((bigmig_config.scanlines >> 4) & 3, s) << 4) | (bigmig_config.scanlines & ~0x30);
 		OsdWrite(m++, s, menusub == 3, 0);
@@ -1652,7 +1758,7 @@
 		strcat(s, config_stereo_msg[bigmig_config.audio & 3]);
 		OsdWrite(m++, s, menusub == 7, 0);
 		strcpy(s, " Audio Filter  : ");
-		strcat(s, (~bigmig_get_extcfg() & 0x10000) ? "Auto(LED)" : (bigmig_get_extcfg() & 0x8000) ? "On" : "Off");
+		strcat(s, (~bigmig_get_extcfg() & 0x10000) ? "Auto(LED)" : (bigmig_get_extcfg() & 0x8000) ? BM_OSD_VAL("On", "ON") : BM_OSD_VAL("Off", "OFF"));
 		OsdWrite(m++, s, menusub == 8, 0);
 		strcpy(s, " Model         : ");
 		strcat(s, (bigmig_get_extcfg() & 0x20000) ? "A4000" : "A2000");
@@ -1682,7 +1788,25 @@
 				break;
 
 
+#ifdef BIGMIG_DE25
+			case 1:   /* Zero Lag: it only selects (the " Apply" row below appears when it differs) */
+				{
+					int zl_locked = 0;
+					video_zerolag_row_text(NULL, &zl_locked);
+					if (zl_locked) break;   /* Direct Video, a core without Genlock (n/a), or the ini decides (locked, drawn normal) */
+					de25_zl_row_cycle(minus);   /* OFF <-> Genlock; nothing switches */
+				}
+				break;
+#endif
+
 			case 2:
+#ifdef BIGMIG_DE25
+				if (de25_zl_apply_shown())   /* " Apply" holds index 2 (Video area by hidden) */
+				{
+					if (select && de25_zl_apply() == DE25_ZL_R_PAGE) bigmig_zerolag_open(1);
+					break;
+				}
+#endif
 				bigmig_config.scanlines &= ~0x80;
 				bigmig_config.scanlines ^= 0x40;
 				bigmig_ConfigVideo(bigmig_config.scanlines);
@@ -1745,6 +1869,7 @@
 				{
 					menustate = MENU_BIGMIG_MAIN1;
 #ifdef BIGMIG_DE25
+					de25_zl_row_reset();   /* an unapplied pick is dropped when the page is left */
 					menusub = 12;
 #else
 					menusub = 11;
@@ -1761,12 +1886,118 @@
 		{
 			menustate = MENU_BIGMIG_MAIN1;
 #ifdef BIGMIG_DE25
+			de25_zl_row_reset();   /* an unapplied pick is dropped when the page is left */
 			menusub = 12;
 #else
 			menusub = 11;
 #endif
 		}
 		break;
+
+#ifdef BIGMIG_DE25
+	/* The Zero Lag page: opened by the Audio & Video " Apply" row (the WARNING
+	   step: Back / Apply, the cursor on Back) or taken by bigmig_zerolag_hook() (bigmig_menu_glue.inc) when a boot
+	   probation counts; after Apply it is the PROBATION step (Cancel / Keep, the cursor on Cancel).  The keys are read
+	   HERE from the raw code: up / down move, Enter takes the item under the cursor (not within DE25_ZL_GUARD_MS of the
+	   step opening), any other PRESS is Back / Cancel.  Every string is in de25/de25_zerolag.h. */
+	case MENU_BIGMIG_ZEROLAG1:
+		{
+			char zl_line[48];
+			const int prob = de25_zl_probation();
+			if (zl_page_fresh)
+			{
+				zl_page_fresh = 0;
+				de25_zl_page_shown();   /* the boot's PROBATION page: cursor on Cancel; no-op for the WARNING step */
+			}
+			const int pg  = de25_zl_page();
+			const int cur = de25_zl_cursor();
+			parentstate  = menustate;
+			menumask     = 0;           /* the cursor is the module's (de25_zl_cursor()), not menu.cpp's walk */
+			helptext_idx = 0;
+			OsdSetTitle(DE25_ZL_NAME);
+			m = 0;
+			OsdWrite(m++);
+			if (pg == DE25_ZL_PG_WARN)
+			{
+				snprintf(zl_line, sizeof(zl_line), DE25_ZL_WARN1_FMT, de25_zl_value_name(de25_zl_selected()));
+				OsdWrite(m++, zl_line, 0, 0);
+				OsdWrite(m++, DE25_ZL_WARN2, 0, 0);
+				OsdWrite(m++, DE25_ZL_WARN3, 0, 0);
+				snprintf(zl_line, sizeof(zl_line), DE25_ZL_WARN4_FMT, DE25_ZL_PROBATION_MS / 1000);
+				OsdWrite(m++, zl_line, 0, 0);
+				OsdWrite(m++);
+				OsdWrite(m++, DE25_ZL_ITEM_BACK, cur == 0, 0);
+				OsdWrite(m++, DE25_ZL_ITEM_APPLY, cur == 1, 0);
+			}
+			else
+			{
+				snprintf(zl_line, sizeof(zl_line), DE25_ZL_TRY_FMT, de25_zl_value_name(de25_zl_value()));
+				OsdWrite(m++, zl_line, 0, 0);
+				OsdWrite(m++);
+				if (prob == DE25_ZL_P_COUNTING)
+				{
+					snprintf(zl_line, sizeof(zl_line), DE25_ZL_TRY_COUNT_FMT, de25_zl_value_name(de25_zl_prev()),
+					         de25_zl_seconds_left());
+					OsdWrite(m++, zl_line, 0, 0);
+				}
+				else
+				{
+					OsdWrite(m++, video_zerolag_rtg() ? DE25_ZL_ASK_PAUSED : DE25_ZL_ASK_WAIT, 0, 0);
+				}
+				OsdWrite(m++, DE25_ZL_TRY_OTHER, 0, 0);
+				OsdWrite(m++);
+				OsdWrite(m++, DE25_ZL_ITEM_CANCEL, cur == 0, 0);
+				OsdWrite(m++, DE25_ZL_ITEM_KEEP, cur == 1, 0);
+			}
+			for (; m < OsdGetSize(); m++) OsdWrite(m);
+			zl_drawn_secs = de25_zl_seconds_left();
+			zl_drawn_prob = prob;
+			zl_drawn_page = pg;
+			menustate = MENU_BIGMIG_ZEROLAG2;
+		}
+		break;
+
+	case MENU_BIGMIG_ZEROLAG2:
+		if (de25_zl_page() == DE25_ZL_PG_NONE)
+		{
+			/* answered elsewhere (the timeout in the hook): the previous value is in effect again */
+			bigmig_zerolag_answer(DE25_ZL_R_CANCELLED);
+		}
+		else if (c && !(c & UPSTROKE))
+		{
+			/* a PRESS (releases never answer: the Enter that pressed Apply comes back here as its release) */
+			const int k = (c == KEY_UP) ? DE25_ZL_K_UP : (c == KEY_DOWN) ? DE25_ZL_K_DOWN :
+			              (c == KEY_ENTER || c == KEY_KPENTER) ? DE25_ZL_K_ENTER : DE25_ZL_K_OTHER;
+			const int r = de25_zl_page_key(k);
+			if (r == DE25_ZL_R_MOVED || r == DE25_ZL_R_SWITCHED) menustate = MENU_BIGMIG_ZEROLAG1;
+			else if (r != DE25_ZL_R_NONE) bigmig_zerolag_answer(r);
+		}
+		else if (menu || back)
+		{
+			bigmig_zerolag_answer(de25_zl_page_key(DE25_ZL_K_OTHER));   /* a mapped hold (OSD / back): Back / Cancel */
+		}
+		else if (de25_zl_tick())
+		{
+			bigmig_zerolag_answer(DE25_ZL_R_CANCELLED);
+		}
+		else if (de25_zl_seconds_left() != zl_drawn_secs || de25_zl_probation() != zl_drawn_prob ||
+		         de25_zl_page() != zl_drawn_page)
+		{
+			menustate = MENU_BIGMIG_ZEROLAG1;   /* the countdown, or paused <-> counting */
+		}
+		if (menustate == MENU_BIGMIG_ZEROLAG3 && zl_answer != DE25_ZL_R_BACK)
+		{
+			char zl_line[48];
+			if (zl_answer == DE25_ZL_R_KEPT) snprintf(zl_line, sizeof(zl_line), " " DE25_ZL_DONE_KEPT_FMT, de25_zl_value_name(de25_zl_value()));
+			else snprintf(zl_line, sizeof(zl_line), " " DE25_ZL_DONE_BACK_FMT, de25_zl_value_name(de25_zl_value()));
+			for (m = 0; m < OsdGetSize(); m++) OsdWrite(m, m == 3 ? zl_line : "", 0, 0);
+		}
+		break;
+
+	case MENU_BIGMIG_ZEROLAG3:
+		if ((c & UPSTROKE) || CheckTimer(zl_answer_timer)) bigmig_zerolag_close();
+		break;
+#endif
 
 		/******************************************************************/
 		/* system menu */
@@ -1797,7 +2028,7 @@
 				break;
 
 			case 2:
-				strcat(s, "  LCD-On(non-FB)");
+				strcat(s, BM_OSD_VAL("  LCD-On(non-FB)", "  LCD-ON(non-FB)"));
 				break;
 
 			case 3:

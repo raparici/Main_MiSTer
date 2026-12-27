@@ -53,10 +53,13 @@ struct bigmig_amp_dbstat {
 /* API 3: the A76 clock through BL31 b101's SiP call (plat/intel/soc/common/include/socfpga_sip_svc.h). */
 #define BM25_SIP_SMC_A76_CLOCK  0xC2000B25u
 #define BIGMIG_AMP_CPUCLK_VALIDATE 1u   /* flags: ask BL31 to validate only, write nothing */
+#define BIGMIG_AMP_CPUCLK_DSU_SHIFT 16
+#define BIGMIG_AMP_CPUCLK_DSU_MASK  0xffff0000u
+#define BIGMIG_AMP_CPUCLK_DSU(mhz)  (((__u32)(mhz) << BIGMIG_AMP_CPUCLK_DSU_SHIFT) & BIGMIG_AMP_CPUCLK_DSU_MASK)
 
 struct bigmig_amp_cpuclk {
 	__u32 mhz;              /* in: 0 = query; 1400 / 1600 / 1800 = re-plan the main PLL */
-	__u32 flags;            /* in: BIGMIG_AMP_CPUCLK_VALIDATE or 0 */
+	__u32 flags;            /* in: BIGMIG_AMP_CPUCLK_VALIDATE | BIGMIG_AMP_CPUCLK_DSU(MHz), or 0 */
 	__u32 mhz_now;          /* out: the A76 clock BL31 reads back from the clock manager (a1) */
 	__u32 dsu_mhz;          /* out: the DSU/L3 clock read back (a2) */
 	__s32 smc_status;       /* out: a0 -- 0 OK, 2 REJECTED, 4 ERROR, -1 = no such call in this BL31 */

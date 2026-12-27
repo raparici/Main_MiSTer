@@ -175,6 +175,7 @@ const char *emu68_default_kick_path(void);
 #define EMU68_FEAT2_A3D_WAIT_EXACT 0x20000u
 #ifdef BIGMIG_DE25
 #define EMU68_FEAT2_A3D_FLIP_VSYNC 0x40000u
+#define EMU68_FEAT2_PPC            0x100000u
 #endif
 #ifndef BIGMIG_DE25
 #define EMU68_FEAT2_GUEST_MMU      0x80000u
@@ -191,7 +192,8 @@ void emu68_set_features(int fpu_off, int ommx_on, int cpu_model,
                         int jit_depth, int dbf_slow, int chip_slow, int ccr_scan_idx,
                         int cacr_policy, int nocache_depth_idx, int blitwait, int lcnt, int fp_resident_off,
 #ifdef BIGMIG_DE25
-                        int blt_pace_code, int inloop_off, int dtree_on, int a3d_wait_exact, int a3d_flip_vsync);
+                        int blt_pace_code, int inloop_off, int dtree_on, int a3d_wait_exact, int a3d_flip_vsync,
+                        int ppc_on);
 #else
                         int blt_pace_code, int inloop_off, int dtree_on, int a3d_wait_exact, int guest_mmu);
 #endif

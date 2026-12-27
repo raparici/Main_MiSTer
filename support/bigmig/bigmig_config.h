@@ -8,6 +8,12 @@
 #ifndef __BIGMIG_CONFIG_H__
 #define __BIGMIG_CONFIG_H__
 
+#ifdef BIGMIG_DE25
+#define BM_OSD_VAL(de10, de25) de25
+#else
+#define BM_OSD_VAL(de10, de25) de10
+#endif
+
 #include <stdint.h>
 #include "../../file_io.h"
 #include "../../ide.h"
@@ -53,7 +59,10 @@ typedef struct
 
 #define BIGMIG_CFG_ID       "BIGMIGC1"   /* 8 bytes, no NUL - deliberately NOT "MNMGCFG0" */
 #ifdef BIGMIG_DE25
-#define BIGMIG_CFG_VERSION 15
+#define BIGMIG_CFG_VERSION 17   /* 17: ppc_on, the Emu68 page's " PPC" row (0 = OFF, the default), the last byte:
+                                   the DE25 has no tail_pad left.  16 is the DE10's (guest_mmu), reserved here (forced 0); 15 is
+                                   a3d_flip_vsync, the main page's " 3D VSync" row.  bigmig_cfg_migrate() zeroes each byte for
+                                   every older file, and a DE10 Main reads a v17 file as "newer", reading the fields it knows. */
 #else
 #define BIGMIG_CFG_VERSION 16
 #endif
@@ -108,12 +117,20 @@ typedef struct
 	unsigned char     a3d_wait_exact;
 #ifdef BIGMIG_DE25
 	unsigned char     a3d_flip_vsync;
+	unsigned char     guest_mmu;
+	/* DE25 (Ruben Aparicio (@raparici)): the Emu68 page's " PPC" row: whether Emu68 runs its PowerPC on cpu3.
+	   0 = OFF (Default), what every older file reads; 1 = ON.  Wire: feats2 bit 20 (EMU68_FEAT2_PPC), not live:
+	   the bootarg bm25_cpu3=ppc at the next launch, so a change arms the Reset row; only an Emu68 image built with
+	   BM25_PPC=1 honours it.  While it is on, the 3D engine shares cpu2 with the M68K and the M68K's JIT cache is
+	   halved.  bigmig_cfg_normalise() maps anything but an explicit 1 to 0. */
+	unsigned char     ppc_on;             /* v17: 0 = PPC OFF (Default), 1 = ON */
 #else
 	unsigned char     a3d_flip_vsync;
 	unsigned char     guest_mmu;
 #endif
 #ifdef BIGMIG_DE25
-	unsigned char     tail_pad[2];
+	/* No tail_pad on the DE25: ppc_on is the last member, and the static_assert in bigmig_config.cpp checks it
+	   instead.  The next field grows the struct (by 4). */
 #else
 	unsigned char     tail_pad[1];
 #endif
@@ -204,9 +221,28 @@ void bigmig_ConfigAutofire(unsigned char autofire, unsigned char mask);
 void bigmig_set_extcfg(unsigned int ext_cfg);
 unsigned int bigmig_get_extcfg();
 
-#ifndef BIGMIG_DE25
 #define BIGMIG_EXTCFG_TURBO_BLIT 0x01000000u
 static inline int bigmig_turbo_blit_on(unsigned int ext_cfg) { return !(ext_cfg & BIGMIG_EXTCFG_TURBO_BLIT); }
+#ifdef BIGMIG_DE25
+#define BIGMIG_EXTCFG_TURBO_BLIT_OFF BIGMIG_EXTCFG_TURBO_BLIT
+/* THE ONE MAPPING of the stored ext_cfg to the core's status[63:32]: bit 24 inverted (status[56] = 1 = Turbo = the
+   config's OFF bit clear), every other bit as stored.  bigmig_set_extcfg() is its only caller, so the push at start
+   (ApplyConfiguration) and every OSD toggle go through it. */
+/* DE25 (Ruben Aparicio (@raparici)): ext_cfg bits 25-26 = the Audio & Video page's "Zero Lag" row, Main-only:
+   0 Off (what every older or zeroed cfg holds), 3 Line Fit (shown "Genlock"), only on a core that reports it
+   (UIO_SET_VIDEO answer bit 2), else it acts as Off and stays stored, as it does while MiSTer.ini decides by
+   itself.  1 and 2 load as Off.  Only a confirmed value is stored.  Never on the wire: bigmig_extcfg_wire() clears
+   them, and the row reaches the core only as UIO_SET_VIDEO word 0 bit 13, behind Main's confirmation. */
+#define BIGMIG_EXTCFG_ZEROLAG_MASK  0x06000000u
+#define BIGMIG_EXTCFG_ZEROLAG_SHIFT 25
+static inline int bigmig_zerolag_stored(unsigned int ext_cfg)
+{
+	return (int)((ext_cfg & BIGMIG_EXTCFG_ZEROLAG_MASK) >> BIGMIG_EXTCFG_ZEROLAG_SHIFT);
+}
+static inline unsigned int bigmig_extcfg_wire(unsigned int ext_cfg)
+{
+	return (ext_cfg ^ BIGMIG_EXTCFG_TURBO_BLIT_OFF) & ~BIGMIG_EXTCFG_ZEROLAG_MASK;
+}
 #endif
 
 #endif

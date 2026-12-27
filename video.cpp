@@ -43,6 +43,12 @@
 #include "de25/include/bigmig_de25.h"
 #define FB_ADDR  ((uint32_t)BM25_MAINFB_PA) // DE25: Main's 32 MB framebuffer block, right below OWN (0x9E000000; 0x22000000 on the DE10)
 #endif
+#ifdef MISTER_DE25
+#include "de25/de25_adv7513.h"   // DE25: the ADV7513's packets through the fabric
+#endif
+#ifdef BIGMIG_DE25
+#include "de25/de25_zerolag.h"   // DE25: the Audio & Video page's "Zero Lag" row (OFF / Genlock)
+#endif
 
 /*
 --  [2:0] : 011=8bpp(palette) 100=16bpp 101=24bpp 110=32bpp
@@ -108,8 +114,22 @@ bool video_is_direct()
 
 static int video_vsync_adjust()
 {
+#ifdef BIGMIG_DE25
+	// DE25 (Ruben Aparicio (@raparici)): on BigMig the ini's vsync_adjust, with 2 run as 1 (Genlock on a core
+	// that reports it); the Zero Lag row's Genlock (1) only while the ini sets neither Genlock nor VRR.
+	// Direct Video still forces 0.
+	if (!cfg.direct_video && is_bigmig()) return de25_zl_eff_vsync_adjust(cfg.vsync_adjust, cfg.vrr_mode);
+#endif
 	return cfg.direct_video ? 0 : cfg.vsync_adjust;
 }
+
+#ifdef BIGMIG_DE25
+// DE25: the vrr_mode set_vrr_infoframes() uses on BigMig: 0 (no SPD) while Genlock is in effect (the Zero Lag
+// row's, or the ini's vsync_adjust=2 on a core that reports it), else the ini's. On the DE10 the macro is cfg.vrr_mode.
+#define VRR_MODE_CFG ((uint8_t)(is_bigmig() ? de25_zl_eff_vrr_mode(cfg.vrr_mode, cfg.vsync_adjust, cfg.vsync_adjust == 2 && core_has_genlock()) : cfg.vrr_mode))
+#else
+#define VRR_MODE_CFG cfg.vrr_mode
+#endif
 
 static int support_FHD = 0;
 
@@ -1170,8 +1190,38 @@ void video_loadPreset(char *name, bool save)
 	}
 }
 
+#ifdef MISTER_DE25
+/* DE25 (Ruben Aparicio (@raparici)): the ADV7513 is reached through the core's board I2C
+   services (de25/de25_adv7513.cpp), not an HPS i2c bus, so hdmi_main_fd / hdmi_spd_fd stay -1 here. The same packet
+   writes as upstream's below, by that transport; the fabric takes exactly these registers at 0x39 (0x40, 0x4A). */
+static void hdmi_packet_enable_de25(uint8_t mask, bool enable)
+{
+	int v = de25_adv_read(0x39, 0x40);
+	if (v < 0) { printf("DE25: ADV7513 0x40 not readable (no board I2C services, or an older core)\n"); return; }
+	uint8_t packet_val = enable ? (uint8_t)(v | mask) : (uint8_t)(v & ~mask);
+	if (de25_adv_write(0x39, 0x40, packet_val) < 0) printf("DE25: ADV7513 write error (%02X %02X)\n", 0x40, packet_val);
+}
+
+static void hdmi_packet_set_data_de25(uint8_t mask, uint8_t offset, uint8_t *data, int size)
+{
+	if (!data) { hdmi_packet_enable_de25(mask, 0); return; }
+	// upstream's hdmi_config_init table writes 0x4A = 0x80 (auto checksum); on the DE25 the fabric's table does not
+	if (de25_adv_write(0x39, 0x4A, 0x80) < 0) { printf("DE25: ADV7513 0x4A not writable: packet not sent\n"); return; }
+	hdmi_packet_enable_de25(mask, 1);
+	if (de25_adv_write(0x38, offset + 0x1F, 0x80) < 0) { printf("DE25: packet update hold failed (0x%02X)\n", offset + 0x1F); return; }
+	int err = 0;
+	for (int i = 0; i < size; i++) if (de25_adv_write(0x38, offset + i, data[i]) < 0) err++;
+	if (de25_adv_write(0x38, offset + 0x1F, 0x00) < 0) err++;
+	printf("DE25: HDMI packet 0x%02X (%d bytes) written through the fabric%s\n", mask, size, err ? " WITH ERRORS" : "");
+}
+#endif
+
 static void hdmi_packet_enable(uint8_t mask, bool enable)
 {
+#ifdef MISTER_DE25
+	hdmi_packet_enable_de25(mask, enable);
+	return;
+#endif
 	if (hdmi_main_fd >= 0)
 	{
 		uint8_t packet_val = i2c_smbus_read_byte_data(hdmi_main_fd, 0x40);
@@ -1186,6 +1236,10 @@ static void hdmi_packet_enable(uint8_t mask, bool enable)
 
 static void hdmi_packet_set_data(uint8_t mask, uint8_t offset, uint8_t *data, int size)
 {
+#ifdef MISTER_DE25
+	hdmi_packet_set_data_de25(mask, offset, data, size);
+	return;
+#endif
 	if (!data)
 	{
 		hdmi_packet_enable(mask, 0);
@@ -2115,7 +2169,7 @@ static void set_vrr_infoframes()
 {
 	float vrateh = 100000000;
 
-	if (cfg.vrr_mode == 0 || video_is_direct() || minimig_rtg_hdmi)
+	if (VRR_MODE_CFG == 0 || video_is_direct() || minimig_rtg_hdmi)
 	{
 		if (last_vrr_mode != 0)
 		{
@@ -2131,13 +2185,13 @@ static void set_vrr_infoframes()
 	if (current_video_info.vtimeh) vrateh /= current_video_info.vtimeh; else vrateh = 0;
 	if (cfg.vrr_vesa_framerate) vrateh = cfg.vrr_vesa_framerate;
 
-	if ((last_vrr_mode == cfg.vrr_mode) &&
+	if ((last_vrr_mode == VRR_MODE_CFG) &&
 		(last_vrr_rate == vrateh) &&
-		(last_vrr_vfp == v_cur.param.vfp || (cfg.vrr_mode != VRR_VESA && cfg.vrr_mode != VRR_MISTER))) return;
+		(last_vrr_vfp == v_cur.param.vfp || (VRR_MODE_CFG != VRR_VESA && VRR_MODE_CFG != VRR_MISTER))) return;
 
 	read_edid();
 
-	if (!is_edid_valid() && cfg.vrr_mode == 1)
+	if (!is_edid_valid() && VRR_MODE_CFG == 1)
 	{
 		printf("Set VRR: No valid edid, cannot set\n");
 		use_vrr = 0;
@@ -2146,7 +2200,7 @@ static void set_vrr_infoframes()
 
 	if (is_edid_valid()) find_edid_vrr_capability();
 
-	if (cfg.vrr_mode == 1) //autodetect
+	if (VRR_MODE_CFG == 1) //autodetect
 	{
 		for (uint8_t i = 1; i < sizeof(vrr_modes) / sizeof(vrr_cap_t); i++)
 		{
@@ -2157,15 +2211,15 @@ static void set_vrr_infoframes()
 			}
 		}
 	}
-	else if (cfg.vrr_mode == 2)
+	else if (VRR_MODE_CFG == 2)
 	{ //force AMD Freesync
 		use_vrr = VRR_FREESYNC;
 	}
-	else if (cfg.vrr_mode == 3)
+	else if (VRR_MODE_CFG == 3)
 	{ //force Vesa Forum VRR
 		use_vrr = VRR_VESA;
 	}
-	else if (cfg.vrr_mode == 4)
+	else if (VRR_MODE_CFG == 4)
 	{ //force MiSTer VRR
 		use_vrr = VRR_MISTER;
 	}
@@ -2240,7 +2294,7 @@ static void set_vrr_infoframes()
 		hdmi_spare_config(0, 0);
 	}
 
-	last_vrr_mode = cfg.vrr_mode;
+	last_vrr_mode = VRR_MODE_CFG;
 	last_vrr_rate = vrateh;
 	last_vrr_vfp = v_cur.param.vfp;
 
@@ -2324,11 +2378,37 @@ static void video_set_mode(vmode_custom_t *v, double Fpix)
 #ifndef BIGMIG_DE25
 	if (is_bigmig()) bigmig_vsync_wait();   /* BigMig */
 #endif
+#ifdef BIGMIG_DE25
+	// DE25 (Ruben Aparicio (@raparici)): word 0 bit 14 (upstream's vrr_mode) is the BigMig core's VRR request
+	// (the front porch stretched to the chipset's frame), sent only for the ini's VRR (vrr_mode 2..4 with
+	// vsync_adjust=0, and the FreeSync SPD), as upstream.
+	const bool de25_vrr = use_vrr;
+	// Genlock (Line Fit) = word 0 bit 13: only on a core that reports it, for the ini's vsync_adjust=2 or the row's
+	// Genlock (while the ini sets neither), with the matched raster; never with bit 14, not in the menu nor under
+	// the RTG output. The ini's path needs no confirm, as upstream.
+	const bool de25_lf_ok = de25_zl_genlock_wanted(cfg.vsync_adjust, cfg.vrr_mode) && core_has_genlock() && video_vsync_adjust() == 1 &&
+	                        !is_menu() && is_bigmig() && !minimig_rtg_hdmi;
+	const unsigned int de25_req = de25_zl_word0_req(de25_vrr, de25_lf_ok);
+	if (de25_vrr) printf("DE25: VRR requested from the core (vrr_mode, word 0 bit 14)\n");
+	if (de25_req & DE25_ZL_W0_GENLOCK) printf("DE25: Genlock requested from the core (word 0 bit 13, %s)\n",
+	                                          cfg.vsync_adjust == 2 ? "vsync_adjust=2" : "osd");
+	if (cfg.vsync_adjust == 2 && !cfg.direct_video && is_bigmig() && !is_menu() && !core_has_genlock())
+	{
+		static bool de25_va2_said = false;   // said once per Main run
+		if (!de25_va2_said) printf("DE25: vsync_adjust=2 is Genlock, which this core does not report (UIO_SET_VIDEO bit 2): it runs as vsync_adjust=1\n");
+		de25_va2_said = true;
+	}
+	if (is_bigmig() && !is_menu()) de25_zl_on_mode_set(de25_req != 0);   // the Zero Lag probation counts from here
+#endif
 	spi_uio_cmd_cont(UIO_SET_VIDEO);
 	printf("video: ");
 	for (int i = 1; i <= 8; i++)
 	{
+#ifdef BIGMIG_DE25
+		if (i == 1) spi_w((v_cur.param.pr << 15) | de25_req | v_fix.item[i]);   // de25_req: bit 14 or 13, never both
+#else
 		if (i == 1) spi_w((v_cur.param.pr << 15) | ((use_vrr ? 1 : 0) << 14) | v_fix.item[i]);
+#endif
 		//hsync polarity
 		else if (i == 3) spi_w((!!v_cur.param.hpol << 15) | v_fix.item[i]);
 		//vsync polarity
@@ -2341,6 +2421,10 @@ static void video_set_mode(vmode_custom_t *v, double Fpix)
 
 	printf("PLL: ");
 #ifdef BIGMIG_DE25
+	// DE25 (Ruben Aparicio (@raparici)): the first PLL word's bit 15 (upstream's lowlat) is the BigMig core's
+	// "match the chipset's rate" request: at its fixed 148.5 MHz pixel clock the core answers with one constant
+	// raster near CEA at the chipset's rate. vsync_adjust=1 asks for the same; on BigMig the effective
+	// vsync_adjust is never 2, so the "== 2" term below serves the other cores.
 	const bool match_flag = Fpix && !is_menu() && (video_vsync_adjust() == 2 || (video_vsync_adjust() == 1 && is_bigmig()));   // 0 under Direct Video
 #endif
 	for (int i = 9; i < 21; i++)
@@ -3475,6 +3559,12 @@ static void set_yc_mode()
 
 static void spd_config_update()
 {
+#ifdef MISTER_DE25
+	// DE25: the standard / DV1 SPD is not sent: upstream calls this on every OSD open and close, and its ~35
+	// writes over the fabric's 10 kHz I2C bus would stall the main loop. The FreeSync SPD (set_vrr_mode, once a
+	// mode) is sent.
+	return;
+#endif
 	if (use_freesync_spd) return;
 
 	if ((video_is_direct() || minimig_rtg_hdmi) && (cfg.spd_quirk < 3))
@@ -3548,6 +3638,55 @@ static void spd_config_update()
 	}
 }
 
+#ifdef BIGMIG_DE25
+// DE25: the Zero Lag row's glue to MiSTer.ini's cfg (de25/de25_zerolag.h).  A change is re-sent at the next
+// video_mode_adjust() poll; last_vrr_mode is reset so set_vrr_infoframes() re-decides the SPD.
+static bool zerolag_reapply = false;
+void video_zerolag_reapply(void)
+{
+	zerolag_reapply = true;
+	last_vrr_mode = 0xFF;
+}
+
+// Tell the module what MiSTer.ini decides (Genlock / VRR / neither): called at every row draw and before a slot's
+// value is applied (bigmig_config.cpp), so a per-mode section counts too.
+void video_zerolag_ini_sync(void)
+{
+	de25_zl_set_ini(de25_zl_ini_mode(cfg.vsync_adjust, cfg.vrr_mode));
+}
+
+const char *video_zerolag_row_text(int *greyed, int *locked)
+{
+	video_zerolag_ini_sync();
+	/* "n/a" (Direct Video, or no core bit) is greyed; "Genlock (ini)" / "VRR (ini)" are locked, not greyed:
+	   drawn normal like the System page's FastRAM row, the keys change nothing (the menu's case 1 leaves on
+	   `locked`). */
+	const int na = (cfg.direct_video || !core_has_genlock()) ? 1 : 0;
+	if (greyed) *greyed = na;
+	if (locked) *locked = (na || de25_zl_ini_mode(cfg.vsync_adjust, cfg.vrr_mode) != DE25_ZL_INI_NONE) ? 1 : 0;
+	return de25_zl_row_text(de25_zl_selected(), cfg.vsync_adjust, cfg.vrr_mode, cfg.direct_video);   /* the row shows the pick */
+}
+
+// DE25: the core's capability word, its answer to UIO_SET_VIDEO (supports_pr() reads bit 0, supports_vrr() bit 1).
+// Bit 2 = Line Fit / Genlock (DE25_ZL_CAP_GENLOCK): without it the Zero Lag row reads "n/a".
+unsigned int core_video_caps(void)
+{
+	static uint32_t caps = 0xffffffff;
+	if (caps == 0xffffffff) caps = spi_uio_cmd(UIO_SET_VIDEO) & 0xffff;
+	return caps;
+}
+
+int core_has_genlock(void)
+{
+	return (core_video_caps() & DE25_ZL_CAP_GENLOCK) ? 1 : 0;
+}
+
+int video_zerolag_rtg(void)
+{
+	return minimig_rtg_hdmi ? 1 : 0;
+}
+#endif
+
 #define fr_constrain(fr) ((cfg.refresh_min && fr < cfg.refresh_min) ? cfg.refresh_min : (cfg.refresh_max && fr > cfg.refresh_max) ? cfg.refresh_max : fr)
 
 void video_mode_adjust(bool force)
@@ -3589,7 +3728,10 @@ void video_mode_adjust(bool force)
 #ifndef BIGMIG_DE25
 	if ((vid_changed || output_changed || (is_bigmig() && bigmig_vsync_pending())) && !is_menu())
 #else
-	if ((vid_changed || output_changed) && !is_menu())
+	// DE25: a Zero Lag change (row, revert, slot load) re-sends the mode through the same branches as a mode change
+	const bool zl_now = zerolag_reapply && is_bigmig();
+	zerolag_reapply = false;
+	if ((vid_changed || output_changed || zl_now) && !is_menu())
 #endif
 	{
 		if (cfg_has_video_sections())
@@ -3626,11 +3768,21 @@ void video_mode_adjust(bool force)
 
 			printf("\033[1;33madjust_video_mode(%u): vsync_adjust=%d vscale_mode=%d.\033[0m\n", vtime, video_vsync_adjust(), cfg.vscale_mode);
 #ifdef BIGMIG_DE25
+			// DE25: say what the BigMig core does with vsync_adjust (see video_set_mode's match_flag), naming the
+			// ini's vsync_adjust (2 = Genlock) or the OSD row, not the effective value (1 under Genlock).
 			if (video_vsync_adjust() && is_bigmig())
-				printf("DE25: vsync_adjust=%d: the BigMig core matches its HDMI raster to the core's own rate (%.4f Hz) "
+			{
+				const bool genlock = de25_zl_genlock_wanted(cfg.vsync_adjust, cfg.vrr_mode) && core_has_genlock();
+				char who[40];
+				if (genlock && cfg.vsync_adjust == 2) snprintf(who, sizeof(who), "vsync_adjust=2 (Genlock)");
+				else if (genlock) snprintf(who, sizeof(who), "Zero Lag Genlock (OSD)");
+				else if (cfg.vsync_adjust == 2) snprintf(who, sizeof(who), "vsync_adjust=2 (as 1: no Genlock)");
+				else snprintf(who, sizeof(who), "vsync_adjust=%d", video_vsync_adjust());
+				printf("DE25: %s: the BigMig core matches its HDMI raster to the core's own rate (%.4f Hz) "
 				       "with ONE constant mode at the fixed 148.5 MHz pixel clock%s; the pixel clock computed below is not used "
-				       "(the core keeps 1920x1080)\n", video_vsync_adjust(), vtime ? 100000000.0 / vtime : 0.0,
-				       video_vsync_adjust() == 2 ? " -- vsync_adjust=2 runs as 1 (no low-lag mode on the DE25)" : "");
+				       "(the core keeps 1920x1080)\n", who, vtime ? 100000000.0 / vtime : 0.0,
+				       genlock ? " -- Genlock (word 0 bit 13)" : "");
+			}
 #endif
 
 			vmode_custom_t new_mode;
@@ -3705,6 +3857,14 @@ void video_mode_adjust(bool force)
 			user_io_send_buttons(1);
 			rep_force = true;
 		}
+#ifdef BIGMIG_DE25
+		else if (zl_now && !minimig_rtg_hdmi)   // vsync_adjust 0 (VRR, or Off on such an ini): the default mode again
+		{
+			video_set_mode(&v_def, 0);
+			user_io_send_buttons(1);
+			rep_force = true;
+		}
+#endif
 		else if (cfg_has_video_sections()) // if we have video sections but aren't updating the resolution for other reasons, then do it here
 		{
 			video_set_mode(&v_def, 0);

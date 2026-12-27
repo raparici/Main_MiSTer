@@ -46,7 +46,13 @@ static int msgq_pop(char *out, int outsz, int *timeout)
 void InfoQueued(const char *message, int timeout)
 {
 	if (!message) return;
+#ifdef BIGMIG_DE25
+	/* the Zero Lag confirm page must not lose the start popups (Emu68 started, Turbo Blitter): they wait behind it */
+	if (menustate == MENU_INFO || menustate == MENU_BIGMIG_ZEROLAG1 || menustate == MENU_BIGMIG_ZEROLAG2 ||
+	    menustate == MENU_BIGMIG_ZEROLAG3)
+#else
 	if (menustate == MENU_INFO)
+#endif
 	{
 		if (msgq_count > 0)
 		{
@@ -120,3 +126,76 @@ static int bigmig_page_note_due(uint32_t page)
 	bigmig_note_page = 0;
 	return 1;
 }
+
+#ifdef BIGMIG_DE25
+/* ---- DE25: the Zero Lag confirm page, the OSD side of de25/de25_zerolag.cpp (strings: de25/de25_zerolag.h) ------
+ *   - bigmig_zerolag_hook(), called by HandleUI() every pass before its page switch: runs the timeout (a revert never
+ *     depends on the page being drawn) and, while a probation counts, takes the OSD for the page (not from the update
+ *     console, whose child owns the screen: the timeout still reverts there).
+ *   - the page (bigmig_menu.inc): two steps, WARNING (Back / Apply) and PROBATION (Cancel / Keep), the cursor on the
+ *     safe item; the answer stays up until its key is released, so the release does not reach the closed OSD.
+ * New code: Ruben Aparicio (@raparici). */
+#include "../../de25/de25_zerolag.h"
+static int      zl_page_fresh  = 0;   /* the next draw is the page's first: tell the state machine it is on screen */
+static int      zl_return_av   = 0;   /* 1 = opened from the Audio & Video row: go back there, at the row         */
+static int      zl_drawn_secs  = -1;
+static int      zl_drawn_prob  = -1;
+static int      zl_drawn_page  = -1;
+static int      zl_answer      = 0;   /* DE25_ZL_R_KEPT / _CANCELLED / _BACK */
+static uint32_t zl_answer_timer = 0;
+
+static int bigmig_zerolag_page_up(void)
+{
+	return menustate == MENU_BIGMIG_ZEROLAG1 || menustate == MENU_BIGMIG_ZEROLAG2 || menustate == MENU_BIGMIG_ZEROLAG3;
+}
+
+static void bigmig_zerolag_open(int from_av_row)
+{
+	zl_page_fresh = 1;
+	zl_return_av  = from_av_row;
+	zl_drawn_secs = -1;
+	zl_drawn_prob = -1;
+	zl_drawn_page = -1;
+	if (!from_av_row)
+	{
+		OsdSetSize(16);
+		OsdClear();
+		OsdEnable(DISABLE_KEYBOARD);
+	}
+	menusub   = 0;
+	menustate = MENU_BIGMIG_ZEROLAG1;
+}
+
+static void bigmig_zerolag_answer(int answer)
+{
+	zl_answer       = answer;
+	zl_answer_timer = GetTimer(answer == DE25_ZL_R_CANCELLED ? 2500 : 1000);
+	menustate       = MENU_BIGMIG_ZEROLAG3;
+}
+
+static void bigmig_zerolag_close(void)
+{
+	char msg[40];
+	if (zl_answer == DE25_ZL_R_KEPT) snprintf(msg, sizeof(msg), DE25_ZL_DONE_KEPT_FMT, de25_zl_value_name(de25_zl_value()));
+	else snprintf(msg, sizeof(msg), DE25_ZL_DONE_BACK_FMT, de25_zl_value_name(de25_zl_value()));
+	if (zl_return_av)
+	{
+		menustate = MENU_BIGMIG_VIDEO1;
+		menusub   = 1;
+	}
+	else
+	{
+		menustate = MENU_NONE1;
+		Info(msg, 2500);   /* draws: menustate <= MENU_INFO now */
+	}
+}
+
+static void bigmig_zerolag_hook(void)
+{
+	if (!is_bigmig()) return;
+	if (de25_zl_tick() && !bigmig_zerolag_page_up()) printf("DE25: " DE25_ZL_NAME " reverted with the page not up\n");
+	if (de25_zl_probation() != DE25_ZL_P_COUNTING || bigmig_zerolag_page_up()) return;
+	if (menustate == MENU_BIGMIG_UPDATE_RUN || menustate == MENU_BIGMIG_UPDATE_RUN2) return;
+	bigmig_zerolag_open(0);
+}
+#endif

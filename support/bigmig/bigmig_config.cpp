@@ -27,6 +27,9 @@
 #include "bigmig.h"
 #include "bigmig_legacy_cfg.h"
 #include "bigmig_menu.h"
+#ifdef BIGMIG_DE25
+#include "../../de25/de25_zerolag.h"   /* the Zero Lag row (OFF / Genlock) */
+#endif
 
 static_assert(sizeof(bigmig_legacy_cfgTYPE) == BIGMIG_LG_SIZE_CURRENT,
               "the frozen legacy layout must stay exactly what the cards hold");
@@ -43,10 +46,19 @@ static_assert(sizeof(bigmig_configTYPE) <= 65535, "len is uint16_t");
 static_assert(offsetof(bigmig_configTYPE, id) == 0 &&
               offsetof(bigmig_configTYPE, kickstart) == 16,
               "the self-describing envelope is the first 16 bytes and never moves");
+#ifdef BIGMIG_DE25
+/* the DE25 has no tail_pad left: ppc_on is its last member */
+static_assert(sizeof(bigmig_configTYPE) ==
+              offsetof(bigmig_configTYPE, ppc_on) + sizeof(((bigmig_configTYPE *)0)->ppc_on),
+              "bigmig_configTYPE must have NO anonymous trailing pad: an anonymous pad is what "
+              "let upstream's a2065_mode insertion shift the whole BigMig tail in silence");
+static_assert(sizeof(bigmig_configTYPE) == 9344, "BIGMIG-CONTRACT.md: sizeof stays 9344 on both targets");
+#else
 static_assert(sizeof(bigmig_configTYPE) ==
               offsetof(bigmig_configTYPE, tail_pad) + sizeof(((bigmig_configTYPE *)0)->tail_pad),
               "bigmig_configTYPE must have NO anonymous trailing pad: an anonymous pad is what "
               "let upstream's a2065_mode insertion shift the whole BigMig tail in silence");
+#endif
 static_assert(sizeof(BIGMIG_CFG_ID) - 1 == sizeof(((bigmig_configTYPE *)0)->id),
               "the magic must fill id[] exactly (no NUL written, none expected)");
 
@@ -446,6 +458,8 @@ static void bigmig_cfg_migrate(bigmig_configTYPE *c)
 #ifdef BIGMIG_DE25
 	if (c->version < 15)
 		c->a3d_flip_vsync = 0;
+	if (c->version < 17)
+		c->ppc_on = 0;
 #else
 	if (c->version < 16)
 		c->guest_mmu = 0;
@@ -471,6 +485,8 @@ static void bigmig_cfg_normalise(bigmig_configTYPE *c)
 	c->zznet_on          = bigmig_zznet_mode_canon(c->zznet_on);
 #ifdef BIGMIG_DE25
 	c->a3d_flip_vsync    = (c->a3d_flip_vsync == 1u) ? 1u : 0u;
+	c->guest_mmu         = 0;                                     /* reserved on the DE25 */
+	c->ppc_on            = (c->ppc_on == 1u) ? 1u : 0u;           /* anything but an explicit 1 -> 0 */
 #else
 	c->guest_mmu         = (c->guest_mmu == 1u) ? 1u : 0u;
 #endif
@@ -500,7 +516,8 @@ void bigmig_feats_publish(void)
 	                   bigmig_config.dtree_on,
 #ifdef BIGMIG_DE25
 	                   bigmig_config.a3d_wait_exact,
-	                   bigmig_config.a3d_flip_vsync);
+	                   bigmig_config.a3d_flip_vsync,
+	                   bigmig_config.ppc_on);
 #else
 	                   bigmig_config.a3d_wait_exact,
 	                   bigmig_config.guest_mmu);
@@ -513,7 +530,10 @@ int bigmig_cfg_save(int num)
 	bigmig_config.version      = BIGMIG_CFG_VERSION;
 	bigmig_config.len          = (uint16_t)sizeof(bigmig_configTYPE);
 	bigmig_config.env_reserved = 0;
+#ifndef BIGMIG_DE25
 	memset(bigmig_config.tail_pad, 0, sizeof(bigmig_config.tail_pad));
+#endif
+	/* (cfg v17): the DE25 has no tail_pad; its reserved byte (guest_mmu) is zeroed by the normaliser below */
 	bigmig_cfg_normalise(&bigmig_config);
 
 	return FileSaveConfig(GetConfigurationName(num, 0), &bigmig_config, sizeof(bigmig_config));
@@ -628,6 +648,9 @@ static int lg_adopt(bigmig_legacy_cfgTYPE *lg, int size, bigmig_configTYPE *out)
 	memcpy(out->info,      lg->info,      sizeof(out->info));
 	/* upstream split ext_cfg into two 16-bit halves; ours is one 32-bit word */
 	out->ext_cfg      = ((uint32_t)lg->ext_cfg2 << 16) | (uint32_t)lg->ext_cfg;
+#ifdef BIGMIG_DE25
+	out->ext_cfg     &= ~BIGMIG_EXTCFG_ZEROLAG_MASK;   /* upstream's ext_cfg2 bits 9-10 are not a Zero Lag choice */
+#endif
 	out->memory       = lg->memory;
 	out->chipset      = lg->chipset;
 	out->floppy.speed = lg->floppy.speed;
@@ -707,6 +730,9 @@ static int bigmig_cfg_read(const char *filename, bigmig_configTYPE *out, int *le
 #ifdef BIGMIG_DE25
 		if (nf.version < 15)
 			printf("[bigmig-cfg] v%u file: 3D VSync absent -> Off (Default, cfg v15)\n", nf.version);
+		/* a v<=16 file has no PPC byte (its tail_pad was 0 there): it loads as Off */
+		if (nf.version < 17)
+			printf("[bigmig-cfg] v%u file: PPC absent -> Off (Default, cfg v17)\n", nf.version);
 #endif
 		if (nf.version < 10)
 			printf("[bigmig-cfg] v%u file: Blt Pace absent -> Tuned (Default), InnerLoop absent -> ON (Default) "
@@ -998,6 +1024,30 @@ static void bigmig_cfg_defaults(bigmig_configTYPE *c)
 	c->ommx_on       = 1;
 }
 
+#ifdef BIGMIG_DE25
+/* DE25 (Ruben Aparicio (@raparici)): the Zero Lag state machine (de25/de25_zerolag.cpp) writes the RAM cfg only
+   through this hook, Off or a value the user confirmed, so a Save never stores an unconfirmed Genlock. */
+static void bigmig_zerolag_persist(int value)
+{
+	bigmig_config.ext_cfg = (bigmig_config.ext_cfg & ~BIGMIG_EXTCFG_ZEROLAG_MASK) |
+	                        (((unsigned int)value << BIGMIG_EXTCFG_ZEROLAG_SHIFT) & BIGMIG_EXTCFG_ZEROLAG_MASK);
+}
+
+static uint32_t bigmig_zerolag_now(void)
+{
+	return (uint32_t)GetTimer(0);
+}
+
+static void bigmig_zerolag_apply_loaded(void)
+{
+	static const de25_zl_hooks_t hooks = { bigmig_zerolag_now, bigmig_zerolag_persist, video_zerolag_reapply };
+	de25_zl_bind(&hooks);
+	de25_zl_set_core_caps(core_video_caps());   /* Genlock offered only if the core reports it (bit 2) */
+	video_zerolag_ini_sync();
+	de25_zl_load(bigmig_zerolag_stored(bigmig_config.ext_cfg));
+}
+#endif
+
 int bigmig_cfg_load(int num, char reload_kick)
 {
 	int result = 0;
@@ -1074,6 +1124,9 @@ int bigmig_cfg_load(int num, char reload_kick)
 	tk_mark("cfg_load: emu68_stop done, entering ApplyConfiguration(1)");
 	ApplyConfiguration(1);
 	tk_mark("cfg_load: ApplyConfiguration RETURNED, mounting floppies");
+#ifdef BIGMIG_DE25
+	bigmig_zerolag_apply_loaded();   /* a stored Genlock asks for its confirmation at the next native mode set */
+#endif
 	/* Mount the config's own disks LAST - after this config's drive count is in effect. */
 	bigmig_cfg_mount_floppies();
 	tk_watchdog(0);
@@ -1336,7 +1389,11 @@ void bigmig_set_extcfg(unsigned int ext_cfg)
 
 	spi_uio_cmd_cont(UIO_SET_STATUS2);
 	spi32_w(0);
+#ifdef BIGMIG_DE25
+	spi32_w(bigmig_extcfg_wire(ext_cfg));
+#else
 	spi32_w(ext_cfg);
+#endif
 	DisableIO();
 }
 

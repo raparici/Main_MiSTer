@@ -24,10 +24,13 @@ int emu68_de25_cpuclk(unsigned mhz, unsigned flags, struct bigmig_amp_cpuclk *ou
 
 #define HS_PENDING_FLAG  "/media/fat/config/BigMig.hsp_pending"
 
-static const unsigned hs_mhz[]   = { 1400, 1600, 1800 };
+static const unsigned hs_mhz[]   = { 1400, 1600, 1800, 1800 };
+/* the DSU each row asks for (0 = BL31's default for that A76 clock) and the DSU it must read back */
+static const unsigned hs_dsu_req[] = {    0,    0,    0, 1200 };
+static const unsigned hs_dsu[]     = {  933,  800,  900, 1200 };
 /* " Host Speed: " (13) + label must stay within the row's 29 glyphs (bigmig_menu.inc); "(Default)"
    fits only without the blank, the DE10's own trick for "800Mhz (Default)". */
-static const char *hs_label[] = { "1400MHz(Default)", "1600MHz", "1800MHz" };
+static const char *hs_label[] = { "1400MHz(Default)", "1600MHz", "1800MHz", "1800MHz L3 1200" };
 #define HS_COUNT ((int)(sizeof(hs_mhz) / sizeof(hs_mhz[0])))
 
 static char hs_notice[64];
@@ -72,11 +75,18 @@ int bigmig_host_speed_apply(int idx)
 {
 	if (idx < 0 || idx >= HS_COUNT) idx = 0;
 	struct bigmig_amp_cpuclk c;
-	int r = emu68_de25_cpuclk(hs_mhz[idx], 0, &c);
-	printf("[hostspeed] requested %u MHz -> %s, A76 %u MHz, DSU %u MHz, relock %u ticks\n",
-	       hs_mhz[idx], r == 0 ? "OK" : strerror(-r), c.mhz_now, c.dsu_mhz, c.lock_ticks);
+	int r = emu68_de25_cpuclk(hs_mhz[idx], BIGMIG_AMP_CPUCLK_DSU(hs_dsu_req[idx]), &c);
+	printf("[hostspeed] requested %u MHz DSU %u -> %s, A76 %u MHz, DSU %u MHz, relock %u ticks\n",
+	       hs_mhz[idx], hs_dsu[idx], r == 0 ? "OK" : strerror(-r), c.mhz_now, c.dsu_mhz, c.lock_ticks);
 	if (r < 0) { hs_set_notice(idx, r, &c); return 0; }
 	hs_notice[0] = 0;
+	if (c.dsu_mhz != hs_dsu[idx])
+	{
+		/* xmas-clk: a BL31 before xmas1 ignores the DSU and plans the A76 clock's default one.  The A76
+		   clock is what the row is for: settled, and the OSD says what the L3 got. */
+		printf("[hostspeed] DSU reads %u MHz, not %u: this BL31 does not choose the DSU\n", c.dsu_mhz, hs_dsu[idx]);
+		snprintf(hs_notice, sizeof hs_notice, "Host Speed %s\nDSU at %u MHz (old BL31)", hs_label[idx], c.dsu_mhz);
+	}
 	return (int)c.mhz_now * 1000;
 }
 
@@ -91,7 +101,7 @@ int bigmig_host_speed_set(int idx)
 	if (emu68_is_started()) return BIGMIG_HS_DEFERRED;
 
 	struct bigmig_amp_cpuclk c;
-	int r = emu68_de25_cpuclk(hs_mhz[idx], 0, &c);
+	int r = emu68_de25_cpuclk(hs_mhz[idx], BIGMIG_AMP_CPUCLK_DSU(hs_dsu_req[idx]), &c);
 	if (r == 0) { hs_notice[0] = 0; return BIGMIG_HS_APPLIED; }
 	hs_set_notice(idx, r, &c);
 	if (r == -EOPNOTSUPP || r == -ENOTTY || r == -ENODEV) return BIGMIG_HS_NO_DRIVER;
@@ -115,10 +125,11 @@ int bigmig_host_speed_apply_saved(void)
 
 	struct bigmig_amp_cpuclk c;
 	int r = emu68_de25_cpuclk(0, 0, &c);   /* query: what the clock manager holds now */
-	if (r == 0 && c.mhz_now == hs_mhz[idx])
+	/* xmas-clk: the DSU is part of the row (1800 and "1800 L3 1200" share the A76 clock) */
+	if (r == 0 && c.mhz_now == hs_mhz[idx] && c.dsu_mhz == hs_dsu[idx])
 	{
 		if (idx == 0) unlink(HS_PENDING_FLAG);
-		printf("[hostspeed] A76 already at %u MHz: nothing to apply\n", c.mhz_now);
+		printf("[hostspeed] A76 already at %u MHz, DSU %u MHz: nothing to apply\n", c.mhz_now, c.dsu_mhz);
 		return 1;
 	}
 	if (r == -EOPNOTSUPP || r == -ENOTTY || r == -ENODEV)

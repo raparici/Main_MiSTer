@@ -315,7 +315,7 @@ extern const char *version;
 
 const char *config_tos_wrprot[] = { "None", "A:", "B:", "A: and B:" };
 
-const char *config_scanlines_msg[] = { "Off", "HQ2x", "CRT 25%" , "CRT 50%" , "CRT 75%" };
+const char *config_scanlines_msg[] = { BM_OSD_VAL("Off", "OFF"), "HQ2x", "CRT 25%" , "CRT 50%" , "CRT 75%" };
 const char *config_blank_msg[] = { "Blank", "Blank+" };
 const char *config_dither_msg[] = { "off", "SPT", "RND", "S+R" };
 const char *config_autofire_msg[] = { "        AUTOFIRE OFF", "        AUTOFIRE FAST", "        AUTOFIRE MEDIUM", "        AUTOFIRE SLOW" };
@@ -325,7 +325,7 @@ const char *config_button_turbo_choice_msg[] = { "A only", "B only", "A & B" };
 const char *joy_button_map[] = { "RIGHT", "LEFT", "DOWN", "UP", "A", "B", "X", "Y", "L", "R", "SELECT", "START", "KBD TOGGLE", "Menu" };
 const char *joy_ana_map[] = { "DPAD test: Press RIGHT", "DPAD test: Press DOWN", "Stick 1: Analog RIGHT", "Stick 1: Analog DOWN", "Stick 2: Analog RIGHT", "Stick 2: Analog DOWN" };
 const char *config_stereo_msg[] = { "0%", "25%", "50%", "100%" };
-const char *config_dsnd_msg[] = { "Off", "Quiet", "Normal", "Loud" };
+const char *config_dsnd_msg[] = { BM_OSD_VAL("Off", "OFF"), "Quiet", "Normal", "Loud" };
 const char *config_cdspeed_msg[] = { "Original", "2x", "4x", "Max Speed" };
 const char *config_uart_msg[] = { "      None", "       PPP", "   Console", "      MIDI", "     Modem", "UDP", "SNI"};
 const char *config_midilink_mode[] = {"Local", "Local", "  USB", "  UDP", "-----", "-----", "  USB" };
@@ -1828,6 +1828,9 @@ void HandleUI(void)
 		break;
 	}
 
+#ifdef BIGMIG_DE25
+	bigmig_zerolag_hook();   // support/bigmig/: the Zero Lag timeout, and its confirm page takes the OSD when due
+#endif
 	// Switch to current menu screen
 	switch (menustate)
 	{
@@ -4187,7 +4190,7 @@ void HandleUI(void)
 				!mt32pi_usb_enabled || mt32pi_usb_synth != 1);
 
 			sprintf(s, " Reversed Stereo:    %s",
-				mt32pi_reversed_stereo ? "On" : "Off");
+				mt32pi_reversed_stereo ? BM_OSD_VAL("On", "ON") : BM_OSD_VAL("Off", "OFF"));
 			OsdWrite(m++, s, menusub == 4, !mt32pi_usb_enabled);
 
 			OsdWrite(m++);
@@ -5667,13 +5670,13 @@ void HandleUI(void)
 			// Blitter is always present in >= STE
 			enable = (tos_system_ctrl() & (TOS_CONTROL_STE | TOS_CONTROL_MSTE)) ? 1 : 0;
 			strcpy(s, " Blitter:    ");
-			strcat(s, ((tos_system_ctrl() & TOS_CONTROL_BLITTER) || enable) ? "On" : "Off");
+			strcat(s, ((tos_system_ctrl() & TOS_CONTROL_BLITTER) || enable) ? BM_OSD_VAL("On", "ON") : BM_OSD_VAL("Off", "OFF"));
 			MenuWrite(m++, s, menusub == 6, enable);
 
 			// Viking card can only be enabled with max 8MB RAM
 			enable = (tos_system_ctrl() & 0xe) <= TOS_MEMCONFIG_8M;
 			strcpy(s, " Viking:     ");
-			strcat(s, ((tos_system_ctrl() & TOS_CONTROL_VIKING) && enable) ? "On" : "Off");
+			strcat(s, ((tos_system_ctrl() & TOS_CONTROL_VIKING) && enable) ? BM_OSD_VAL("On", "ON") : BM_OSD_VAL("Off", "OFF"));
 			MenuWrite(m++, s, menusub == 7, enable ? 0 : 1);
 
 			strcpy(s, " Aspect:     ");
@@ -5686,8 +5689,8 @@ void HandleUI(void)
 			MenuWrite(m++, s, menusub == 9);
 
 			strcpy(s, " Mono 60Hz:  ");
-			if (tos_system_ctrl() & TOS_CONTROL_MDE60) strcat(s, "On");
-			else                                       strcat(s, "Off");
+			if (tos_system_ctrl() & TOS_CONTROL_MDE60) strcat(s, BM_OSD_VAL("On", "ON"));
+			else                                       strcat(s, BM_OSD_VAL("Off", "OFF"));
 			MenuWrite(m++, s, menusub == 10);
 
 			strcpy(s, " Video Crop: ");
@@ -6172,7 +6175,7 @@ void HandleUI(void)
 				break;
 
 			case 2:
-				strcat(s, "  LCD-On(non-FB)");
+				strcat(s, BM_OSD_VAL("  LCD-On(non-FB)", "  LCD-ON(non-FB)"));
 				break;
 
 			case 3:
@@ -6905,7 +6908,7 @@ void HandleUI(void)
 			{
 				strcpy(s, " SNAC Autofire:");
 				strcat(s, (minimig_config.snac_autofire % 3 == 2) ? "         Fast" :
-				          (minimig_config.snac_autofire % 3 == 1) ? "         Slow" : "          Off");
+				          (minimig_config.snac_autofire % 3 == 1) ? "         Slow" : BM_OSD_VAL("          Off", "          OFF"));
 				menumask |= 0x100;
 				MenuWrite(m++, s, menusub == 8, 0);
 			}
@@ -7458,7 +7461,7 @@ void HandleUI(void)
 		OsdWrite(m++, s, menusub == 6, 0);
 		// the cartridge: HRTmon or the Action Replay (AR5, DeMoN v2)
 		strcpy(s, " Cartridge: ");
-		strcat(s, !(minimig_config.memory & 0x40) ? "Off" :
+		strcat(s, !(minimig_config.memory & 0x40) ? BM_OSD_VAL("Off", "OFF") :
 			(minimig_get_extcfg() & MINIMIG_EXTCFG_AR) ? "Action Replay" : "HRTmon");
 		OsdWrite(m++, s, menusub == 7, 0);
 
@@ -7763,7 +7766,7 @@ void HandleUI(void)
 			if (ide_on)
 			{
 				strcpy(s, " Fast-IDE (68020) : ");
-				strcat(s, (minimig_config.ide_cfg & 0x20) ? "Off" : "On ");
+				strcat(s, (minimig_config.ide_cfg & 0x20) ? BM_OSD_VAL("Off", "OFF") : BM_OSD_VAL("On ", "ON "));
 				MenuWrite(m++, s, menusub == 6, !ide_on || !(minimig_config.cpu & 2));
 				if (!(minimig_config.cpu & 2)) menumask &= ~0x40;
 
@@ -8090,7 +8093,7 @@ void HandleUI(void)
 		strcat(s, config_stereo_msg[minimig_config.audio & 3]);
 		OsdWrite(m++, s, menusub == 7, 0);
 		strcpy(s, " Audio Filter  : ");
-		strcat(s, (~minimig_get_extcfg() & 0x10000) ? "Auto(LED)" : (minimig_get_extcfg() & 0x8000) ? "On" : "Off");
+		strcat(s, (~minimig_get_extcfg() & 0x10000) ? "Auto(LED)" : (minimig_get_extcfg() & 0x8000) ? BM_OSD_VAL("On", "ON") : BM_OSD_VAL("Off", "OFF"));
 		OsdWrite(m++, s, menusub == 8, 0);
 		strcpy(s, " Model         : ");
 		strcat(s, (minimig_get_extcfg() & 0x20000) ? "A1200" : "A500");

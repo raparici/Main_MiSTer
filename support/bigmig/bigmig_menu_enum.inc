@@ -39,3 +39,8 @@
 	MENU_BIGMIG_3DX2_1,          /* the 3Dx2 GPU page                                  */
 	MENU_BIGMIG_3DX2_2,          /* its input handler (must follow 3DX2_1)             */
 #endif
+#ifdef BIGMIG_DE25
+	MENU_BIGMIG_ZEROLAG1,        /* the confirm page (draw; redrawn each second)       */
+	MENU_BIGMIG_ZEROLAG2,        /* its input handler (must follow ZEROLAG1)           */
+	MENU_BIGMIG_ZEROLAG3,        /* the answer shown until the key is released         */
+#endif
